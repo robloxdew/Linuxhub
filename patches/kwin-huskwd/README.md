@@ -2,7 +2,7 @@
 
 把 LinuxHub 的桌面从 GNOME（Mutter 46 + `--wd`）换成 KDE（KWin + 同一套 Anland 显示协议）的必要组件。
 
-> **状态：骨架，未编译、未在真机验证。** 协议部分（`huskwd_producer.*`）与上游 `wdproto/` 逐条对齐；KWin 侧（`huskwd_backend.*`）是按 Plasma 6 私有 API 的形状写的壳，编译前必须按目标版本校正。
+> **状态：协议层已在 x86_64 Linux 上端到端跑通（`huskwd_mocktest` → PASS，10 帧像素校验通过）；KWin 侧（`huskwd_backend.*` / `huskwd_output.*`）仍是按 Plasma 6 私有 API 写的壳，未编译。**
 
 ## 为什么需要这个
 
@@ -11,11 +11,31 @@ LinuxHub 的桌面进程**就是**显示链路的生产者：`gnome-shell` 以 W
 ## 目录
 
 ```
-huskwd_producer.h/.cpp    Anland producer 客户端（握手、fd 环、输入事件解析）—— 不依赖 KWin
-huskwd_backend.h/.cpp     KWin::Platform 子类骨架（output / egl backend / input backend）
-metadata.json             KPlugin 元数据（平台插件）
-CMakeLists.txt            out-of-tree 构建，链接 KWin 私有头
+huskwd_producer.h/.cpp    Anland producer 客户端（握手、5 个 fd 槽位、输入事件解析）—— 不依赖 KWin
+huskwd_framesink.h/.cpp   帧接收端：BUFS_READY 的 dma-buf 环 → mmap → 画测试图 → 回 frame-done
+huskwd_output.h/.cpp      KWin::Output 子类（SCREEN_INFO → 模式集/刷新率）—— 依赖 KWin 私有头
+huskwd_backend.h/.cpp     KWin::Platform 子类骨架（egl backend / input backend 待填）
+tools/huskwd_mocktest.cpp 端到端自测：进程内假扮 daemon+consumer，无需 Android
+tools/huskwd_smoketest.cpp 真机冒烟：连真实 socket 画彩条
+metadata.json / CMakeLists.txt
 ```
+
+## 已验证的部分（阶段 1 的协议链路）
+
+`huskwd_mocktest` 在同一个进程里起两半：一边假扮 broker+consumer（accept、发 SCREEN_INFO、回
+5 个 fd、推 BUFS_READY、写 shm 索引 + eventfd、收 frame-done），另一边跑真实的
+`Producer` + `FrameSink`。断言：握手顺序、fd 槽位、BUFS_READY 的 SCM_RIGHTS 解析、mmap、
+按槽位号回帧、像素真的被写入。
+
+```
+$ ./huskwd_mocktest
+mock: 10 帧全部校验通过
+结果: PASS（host=0, frames=10）
+```
+
+> 踩坑记录：`FrameSink::reset()` 最初连通道一起清（munmap shm），而 `attachBuffers()`
+> 内部会调 `reset()`，于是挂上缓冲的瞬间 shm 映射就没了，`waitForSlot()` 永远返回 -1。
+> 现在通道生命周期归 `Producer`，`reset()` 只清缓冲槽位。
 
 ## 构建（在 aarch64 Ubuntu 24.04 上，Ubuntu 24.04 自带 Plasma 6.1）
 

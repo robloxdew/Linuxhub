@@ -1,25 +1,24 @@
 /*
  * HuskWD producer 侧客户端实现。协议依据见 huskwd_producer.h 文件头。
  *
- * 完成度说明（务必先读）：
- *   [已对齐] hello / screen_info / pickup_fds / fds_ready 的握手顺序与帧格式，
- *            与 display_daemon.c 的 handle_new_connection()、try_deliver_fds() 逐条对应。
- *   [已对齐] 数据消息头 data_msg{type,size} 的解析与 INPUT_EVENT 的变长 payload 切分。
- *   [TODO]   缓冲轮转（DATA_MSG_BUF_READY / DATA_MSG_REFRESH_DONE）的归属状态机，
- *            必须与 consumer 侧 wd_bridge.c 的 BufferQueue 槽位语义一起定，阶段 2 补。
- *   [TODO]   gbm 分配与 dma-buf 导出，见 wd/gbm_alloc.c（guest 侧需走 Husk 的 /dev/dri 视图）。
+ * 完成度：
+ *   [对齐] hello / screen_info / pickup_fds / fds_ready 的握手顺序与帧格式
+ *   [对齐] 5 个 fd 的槽位语义（display_consumer.c send_hello_fds 注释）
+ *   [对齐] BUFS_READY（fds + N*buf_info）、INPUT_EVENT（含变长 payload）
+ *   [待验证] 多 host 端（远程编码器）场景下的 fd 数量；当前按 consumer 侧 5 个实现
  */
 #include "huskwd_producer.h"
 
 #include <cerrno>
 #include <cstring>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace HuskWD {
 
 namespace {
-constexpr int kMaxFds = MAX_BUFS;
+constexpr int kMaxFds = MAX_BUFS + 8;  // broker 用 MAX_FDS 投递，这里给足余量
 }
 
 Producer::~Producer()
@@ -29,16 +28,12 @@ Producer::~Producer()
 
 void Producer::close()
 {
-    for (int fd : m_dataFds)
+    const int fds[] = {m_bufReadyEfd, m_fenceFd, m_dataFd, m_shmFd, m_audioFd, m_ctrlFd};
+    for (int fd : fds)
         if (fd >= 0)
             ::close(fd);
-    m_dataFds.clear();
-    if (m_ctrlFd >= 0) {
-        ::close(m_ctrlFd);
-        m_ctrlFd = -1;
-    }
+    m_bufReadyEfd = m_fenceFd = m_dataFd = m_shmFd = m_audioFd = m_ctrlFd = -1;
     m_hasScreen = false;
-    m_pendingBufs = 0;
 }
 
 bool Producer::connectToDaemon(const std::string &socketPath)
@@ -48,23 +43,18 @@ bool Producer::connectToDaemon(const std::string &socketPath)
     if (m_ctrlFd < 0)
         return false;
 
-    // broker 在 accept 时读取首条 ctrl_msg 判定角色，PRODUCER_HELLO 必须第一条。
+    // broker 在 accept 时读首条 ctrl_msg 判定角色，PRODUCER_HELLO 必须是第一条。
     ctrl_msg hello {};
     hello.type = CTRL_MSG_PRODUCER_HELLO;
     hello.size = 0;
-    if (send_all(m_ctrlFd, &hello, sizeof(hello)) < 0)
-        return false;
-
-    // broker 若已持有 consumer 的 SCREEN_INFO 会立刻推给我们；否则等 CONSUMER_CHANGED。
-    return true;
+    return send_all(m_ctrlFd, &hello, sizeof(hello)) == 0;
 }
 
 bool Producer::recvCtrl(ctrl_msg *hdr, std::vector<uint8_t> *payload, std::vector<int> *fds,
                         int timeoutMs)
 {
     pollfd pfd {m_ctrlFd, POLLIN, 0};
-    int rc = ::poll(&pfd, 1, timeoutMs);
-    if (rc <= 0)
+    if (::poll(&pfd, 1, timeoutMs) <= 0)
         return false;
 
     int rawFds[kMaxFds];
@@ -74,13 +64,14 @@ bool Producer::recvCtrl(ctrl_msg *hdr, std::vector<uint8_t> *payload, std::vecto
 
     if (payload) {
         payload->assign(hdr->size, 0);
-        if (hdr->size > 0 && recv_all(m_ctrlFd, payload->data(), hdr->size) < 0)
+        if (hdr->size > 0 && recv_all(m_ctrlFd, payload->data(), hdr->size) < 0) {
+            for (int i = 0; i < fdCount; ++i)
+                ::close(rawFds[i]);
             return false;
+        }
     }
     if (fds) {
-        fds->clear();
-        for (int i = 0; i < fdCount; ++i)
-            fds->push_back(rawFds[i]);
+        fds->assign(rawFds, rawFds + fdCount);
     } else {
         for (int i = 0; i < fdCount; ++i)
             ::close(rawFds[i]);
@@ -96,14 +87,14 @@ bool Producer::waitForScreenInfo(ScreenInfo *out, int timeoutMs)
         return true;
     }
 
-    const int deadlineStep = 100;
+    const int step = 100;
     int elapsed = 0;
     while (elapsed < timeoutMs) {
         ctrl_msg hdr {};
         std::vector<uint8_t> payload;
         std::vector<int> fds;
-        if (!recvCtrl(&hdr, &payload, &fds, deadlineStep)) {
-            elapsed += deadlineStep;
+        if (!recvCtrl(&hdr, &payload, &fds, step)) {
+            elapsed += step;
             continue;
         }
         for (int fd : fds)
@@ -121,15 +112,14 @@ bool Producer::waitForScreenInfo(ScreenInfo *out, int timeoutMs)
                 *out = m_screen;
             return true;
         }
-        // CONSUMER_CHANGED：consumer 换了尺寸/分辨率，broker 会随后补发 screen_info。
-        if (hdr.type == CTRL_MSG_CONSUMER_CHANGED) {
+        // consumer 换了尺寸：broker 会推进 fallback 并随后补发新的 SCREEN_INFO。
+        if (hdr.type == CTRL_MSG_CONSUMER_CHANGED)
             m_hasScreen = false;
-        }
     }
     return false;
 }
 
-bool Producer::pickupDataFds(int timeoutMs)
+bool Producer::pickupChannels(int timeoutMs)
 {
     if (m_ctrlFd < 0)
         return false;
@@ -149,8 +139,20 @@ bool Producer::pickupDataFds(int timeoutMs)
             elapsed += step;
             continue;
         }
-        if (hdr.type == CTRL_MSG_FDS_READY && !fds.empty()) {
-            m_dataFds = std::move(fds);
+        if (hdr.type == CTRL_MSG_FDS_READY) {
+            if (fds.size() < 5) {
+                for (int fd : fds)
+                    ::close(fd);
+                return false;
+            }
+            m_bufReadyEfd = fds[0];
+            m_fenceFd = fds[1];
+            m_dataFd = fds[2];
+            m_shmFd = fds[3];
+            m_audioFd = fds[4];
+            // 多余的 fd（未来扩展）直接关掉，避免泄漏
+            for (size_t i = 5; i < fds.size(); ++i)
+                ::close(fds[i]);
             return true;
         }
         for (int fd : fds)
@@ -161,36 +163,80 @@ bool Producer::pickupDataFds(int timeoutMs)
     return false;
 }
 
-bool Producer::pollMessage(uint32_t *type, std::vector<uint8_t> *payload)
+bool Producer::pollMessage(uint32_t *type, std::vector<uint8_t> *payload,
+                           std::vector<int> *fds, int timeoutMs)
 {
-    if (m_dataFds.empty())
+    if (m_dataFd < 0)
         return false;
 
-    // 数据通道是 socketpair，生产者这一端通常就是 m_dataFds[0]。
-    // [待验证] 若 broker 投递的是多个 fd（每缓冲一条），需要按 BUF_READY 里的 index 选 fd。
-    int fd = m_dataFds.front();
+    pollfd pfd {m_dataFd, POLLIN, 0};
+    if (::poll(&pfd, 1, timeoutMs) <= 0)
+        return false;
 
+    // 头 + 可能的 SCM_RIGHTS（BUFS_READY 带 dma-buf fd）必须用 recvmsg 一次收。
     data_msg hdr {};
-    // 先窥探是否有完整头部，避免阻塞。
-    pollfd pfd {fd, POLLIN, 0};
-    if (::poll(&pfd, 1, 0) <= 0)
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * MAX_BUFS)];
+        cmsghdr align;
+    } cmsg;
+    std::memset(&cmsg, 0, sizeof(cmsg));
+
+    iovec iov {&hdr, sizeof(hdr)};
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg.buf;
+    msg.msg_controllen = sizeof(cmsg.buf);
+
+    ssize_t n;
+    do {
+        n = ::recvmsg(m_dataFd, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n != ssize_t(sizeof(hdr)))
         return false;
 
-    if (recv_all(fd, &hdr, sizeof(hdr)) < 0)
-        return false;
+    if (fds) {
+        fds->clear();
+        for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *p = reinterpret_cast<const int *>(CMSG_DATA(c));
+                fds->insert(fds->end(), p, p + count);
+            }
+        }
+    } else {
+        for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *p = reinterpret_cast<const int *>(CMSG_DATA(c));
+                for (size_t i = 0; i < count; ++i)
+                    ::close(p[i]);
+            }
+        }
+    }
 
     if (payload) {
         payload->assign(hdr.size, 0);
-        if (hdr.size > 0 && recv_all(fd, payload->data(), hdr.size) < 0)
+        if (hdr.size > 0 && recv_all(m_dataFd, payload->data(), hdr.size) < 0)
             return false;
     } else if (hdr.size > 0) {
-        std::vector<uint8_t> discard(hdr.size);
-        if (recv_all(fd, discard.data(), hdr.size) < 0)
+        std::vector<uint8_t> scratch(hdr.size);
+        if (recv_all(m_dataFd, scratch.data(), hdr.size) < 0)
             return false;
     }
 
     if (type)
         *type = hdr.type;
+    return true;
+}
+
+bool Producer::parseBufsReady(const std::vector<uint8_t> &payload, std::vector<buf_info> *out)
+{
+    if (payload.empty() || payload.size() % sizeof(buf_info) != 0)
+        return false;
+    const size_t n = payload.size() / sizeof(buf_info);
+    out->resize(n);
+    std::memcpy(out->data(), payload.data(), n * sizeof(buf_info));
     return true;
 }
 
@@ -202,7 +248,6 @@ bool Producer::parseInputEvent(const std::vector<uint8_t> &payload, InputRecord 
     std::memcpy(&out->event, payload.data(), sizeof(InputEvent));
     out->type = out->event.type;
 
-    // 变长 payload：clipboard / text_input 的字节紧跟在 20 字节事件之后。
     size_t extraLen = 0;
     switch (out->type) {
     case INPUT_TYPE_CLIPBOARD:
@@ -223,7 +268,7 @@ bool Producer::parseInputEvent(const std::vector<uint8_t> &payload, InputRecord 
 
 bool Producer::setConsumerVar(uint32_t var, uint32_t value)
 {
-    if (m_dataFds.empty())
+    if (m_dataFd < 0)
         return false;
 
     OutputEvent ev {};
@@ -238,12 +283,12 @@ bool Producer::setConsumerVar(uint32_t var, uint32_t value)
     std::vector<uint8_t> buf(sizeof(hdr) + sizeof(ev));
     std::memcpy(buf.data(), &hdr, sizeof(hdr));
     std::memcpy(buf.data() + sizeof(hdr), &ev, sizeof(ev));
-    return send_all(m_dataFds.front(), buf.data(), buf.size()) == 0;
+    return send_all(m_dataFd, buf.data(), buf.size()) == 0;
 }
 
 bool Producer::requestResource(uint32_t serviceType)
 {
-    if (m_dataFds.empty())
+    if (m_dataFd < 0)
         return false;
 
     OutputEvent ev {};
@@ -257,7 +302,7 @@ bool Producer::requestResource(uint32_t serviceType)
     std::vector<uint8_t> buf(sizeof(hdr) + sizeof(ev));
     std::memcpy(buf.data(), &hdr, sizeof(hdr));
     std::memcpy(buf.data() + sizeof(hdr), &ev, sizeof(ev));
-    return send_all(m_dataFds.front(), buf.data(), buf.size()) == 0;
+    return send_all(m_dataFd, buf.data(), buf.size()) == 0;
 }
 
 }  // namespace HuskWD

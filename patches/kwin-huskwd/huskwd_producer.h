@@ -1,15 +1,18 @@
 /*
  * HuskWD producer 侧客户端（KWin 平台插件使用）。
  *
- * 对应上游 Anland 显示协议：app/src/main/cpp/wdproto/common/protocol.h
- * 与 broker 实现：app/src/main/cpp/wdproto/libdisplay_daemon/display_daemon.c
+ * 协议依据：
+ *   app/src/main/cpp/wdproto/common/protocol.h
+ *   app/src/main/cpp/wdproto/libdisplay_daemon/display_daemon.c（broker 握手）
+ *   app/src/main/cpp/wdproto/libdisplay_consumer/display_consumer.c（fd 槽位语义）
  *
- * 设计约束：
- *   - 本文件不依赖 KWin、不依赖 Mutter，只依赖 wdproto/common/ 的 C 代码，
- *     目标是将来能被 Mutter（--wd）和 KWin 插件同时链接。
- *   - 所有协议常量、结构体布局必须与 protocol.h 逐字一致，禁止本地复制一份改。
+ * fd 槽位顺序（**权威定义**在 display_consumer.c 的 send_hello_fds() 注释里）：
+ *   { 0: buf_ready(efd), 1: fence(stream), 2: data(stream), 3: shm(memfd uint32), 4: audio(SEQPACKET) }
+ *   方向：data = 宿主→guest（输入事件、BUFS_READY）；fence = guest→宿主（每帧一条）；
+ *         buf_ready = 宿主→guest 的节拍（写了 shm 里的槽位号后 +1）。
  *
- * GPL-3.0（与上游 Anland 组件一致）。
+ * 本文件不依赖 KWin / Mutter，只依赖 wdproto/common/，目标是被两边共用。
+ * GPL-3.0。
  */
 #ifndef HUSKWD_PRODUCER_H
 #define HUSKWD_PRODUCER_H
@@ -19,7 +22,10 @@
 #include <vector>
 
 #include "common/protocol.h"
+// wdproto 的 socket 工具是 C 代码，C++ 侧必须按 C 链接，否则链接期符号对不上。
+extern "C" {
 #include "common/socket_utils.h"
+}
 
 namespace HuskWD {
 
@@ -30,7 +36,6 @@ struct ScreenInfo {
     uint32_t refreshHz = 0;
 };
 
-/// 一条来自 Android 侧的输入事件（不含变长 payload，payload 走 popClipboard 等接口）。
 struct InputRecord {
     uint32_t type = 0;
     InputEvent event {};
@@ -48,41 +53,55 @@ public:
     /// 连接 broker（HUSK_WD_SOCKET），发 PRODUCER_HELLO。
     bool connectToDaemon(const std::string &socketPath);
 
-    /// 阻塞等待 SCREEN_INFO。broker 的顺序约束：先 screen_info，再 FDS_READY。
+    /// 等 SCREEN_INFO。broker 的顺序约束：先 screen_info，再 FDS_READY。
     bool waitForScreenInfo(ScreenInfo *out, int timeoutMs = 3000);
 
-    /// 向 broker 要数据通道的 fd 环（PICKUP_FDS → FDS_READY + SCM_RIGHTS）。
-    bool pickupDataFds(int timeoutMs = 3000);
+    /// 向 broker 要 5 个 fd（PICKUP_FDS → FDS_READY + SCM_RIGHTS）。
+    /// 拿到后按槽位语义存起来，用下面几个访问器取。
+    bool pickupChannels(int timeoutMs = 3000);
 
-    /// 数据通道上的 fd（socketpair），用于提交缓冲与接收输入。
-    const std::vector<int> &dataFds() const { return m_dataFds; }
+    int bufReadyEfd() const { return m_bufReadyEfd; }
+    int fenceFd() const { return m_fenceFd; }
+    int dataFd() const { return m_dataFd; }
+    int shmFd() const { return m_shmFd; }
+    int audioFd() const { return m_audioFd; }
+    bool channelsReady() const { return m_dataFd >= 0 && m_fenceFd >= 0; }
 
-    /// 非阻塞读一条数据消息；返回 false 表示当前没有可读消息。
-    bool pollMessage(uint32_t *type, std::vector<uint8_t> *payload);
+    /// 从 data 通道读一条消息（timeoutMs 控制阻塞；0 = 立即返回）。
+    /// dma-buf 的 fd 随 BUFS_READY 的 **消息头** 用 SCM_RIGHTS 送来，所以这里必须用
+    /// recvmsg 收头，fds 通过 fds 参数返回（调用方接管所有权）。payload 再用 recv 读。
+    bool pollMessage(uint32_t *type, std::vector<uint8_t> *payload, std::vector<int> *fds,
+                     int timeoutMs = 0);
 
-    /// 把一条 INPUT_EVENT 解析成 InputRecord（含变长 payload）。
+    /// 解析 DATA_MSG_BUFS_READY：payload = N * buf_info。
+    static bool parseBufsReady(const std::vector<uint8_t> &payload, std::vector<buf_info> *out);
+
+    /// 解析 INPUT_EVENT（含 clipboard / text_input 的变长 payload）。
     static bool parseInputEvent(const std::vector<uint8_t> &payload, InputRecord *out);
 
-    /// 上报抖动/刷新率等 consumer 侧运行时开关（OUTPUT_TYPE_SET_CONSUMER_VAR）。
+    /// 上报 consumer 侧运行时开关（OUTPUT_TYPE_SET_CONSUMER_VAR）。
     bool setConsumerVar(uint32_t var, uint32_t value);
 
-    /// 向 Android 侧索要一个服务 fd（如相机），等待 INPUT_TYPE_RESOURCE。
+    /// 索要一个宿主服务 fd（如相机，SERVICE_TYPE_CAMERA）。
     bool requestResource(uint32_t serviceType);
-
-    int controlFd() const { return m_ctrlFd; }
 
     void close();
 
 private:
     int m_ctrlFd = -1;
-    std::vector<int> m_dataFds;
+    int m_bufReadyEfd = -1;
+    int m_fenceFd = -1;
+    int m_dataFd = -1;
+    int m_shmFd = -1;
+    int m_audioFd = -1;
     ScreenInfo m_screen;
     bool m_hasScreen = false;
-    /// 缓冲区归属表：BUF_READY / REFRESH_DONE 的轮转状态，阶段 2 填。
-    int m_pendingBufs = 0;
 
     bool recvCtrl(ctrl_msg *hdr, std::vector<uint8_t> *payload, std::vector<int> *fds,
                   int timeoutMs);
+
+public:
+    const ScreenInfo &screen() const { return m_screen; }
 };
 
 }  // namespace HuskWD
