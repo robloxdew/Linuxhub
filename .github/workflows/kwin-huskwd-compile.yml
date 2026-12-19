@@ -1,10 +1,11 @@
-name: KWin HuskWD backend — compile check
+name: KWin HuskWD backend — build check
 
-# 目的：在没有 arm64 设备、没有本地 KF6 的情况下，验证 src/backends/huskwd/ 里
-# 那 4 个 KWin 子类是否真的能对着真实的 KWin 头文件编过。
+# 结论先说：kwin-dev 只装导出头（kwin_export.h、effect/*），OutputBackend / Output /
+# AbstractEglBackend 这些是**内部头**，不在 /usr/include 里。所以想验证我们的后端能不能编过，
+# 必须在 KWin 源码树里真配置 + 真编译，没有捷径。
 #
-# 结果写进 Job Summary（$GITHUB_STEP_SUMMARY），因为日志面板在浏览器里是懒加载的，
-# Summary 是纯 markdown，任何环境都能读。完整日志作为 artifact 上传。
+# 本工作流：Debian trixie 容器 → 装 Qt6/KF6/epoxy/wayland 依赖 → clone kwin v6.1.5
+# → 打补丁 → cmake 配置 → 只编 kwin 目标 → 结果写进 Job Summary。
 on:
   workflow_dispatch:
   push:
@@ -13,71 +14,81 @@ on:
       - '.github/workflows/kwin-huskwd-compile.yml'
 
 jobs:
-  compile:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     container: debian:trixie
     steps:
       - name: deps
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git build-essential pkg-config \
-            qt6-base-dev qt6-base-private-dev \
-            libkf6coreaddons-dev libkf6config-dev libkf6windowsystem-dev \
-            kwin-dev \
-            libepoxy-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
-            libwayland-dev wayland-protocols libxkbcommon-dev
-          echo "--- 装到了什么"
-          dpkg -l | grep -E 'kwin-dev|qt6-base-dev |libkf6coreaddons-dev' || true
-          echo "--- KWin 头文件在哪"
-          find /usr/include -maxdepth 2 -iname 'outputbackend.h' -o -maxdepth 2 -iname 'output.h' -path '*KWin*' 2>/dev/null | head
-          find /usr -name 'KWinConfig.cmake' 2>/dev/null | head -3
+            ca-certificates git cmake ninja-build pkg-config gettext python3 \
+            qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-wayland-dev \
+            libkf6coreaddons-dev libkf6config-dev libkf6windowsystem-dev libkf6i18n-dev \
+            libkf6crash-dev libkf6kcmutils-dev libkf6service-dev libkf6svg-dev \
+            libkf6widgetsaddons-dev libkf6newstuff-dev libkf6globalaccel-dev \
+            libkf6package-dev libkf6dbusaddons-dev libkf6notifications-dev \
+            libkf6idletime-dev libkf6iconwidgets-dev \
+            libepoxy-dev libdrm-dev libgbm-dev libegl-dev libgles-dev libglx-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libxcb1-dev \
+            libxcb-icccm4-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-cursor-dev libxcvt-dev libinput-dev \
+            libpipewire-0.3-dev libdisplay-info-dev liblcms2-dev libcolord-dev \
+            libcanberra-dev libudev-dev libseat-dev
 
       - uses: actions/checkout@v4
 
-      - name: 取出后端源文件
+      - name: 取 KWin v6.1.5 + 打补丁
         run: |
-          mkdir -p build-src && cd build-src
-          git init -q .
-          git apply --include='src/backends/huskwd/*' ../kwin-patch/0001-huskwd-backend.patch
-          find src/backends/huskwd -name '*.h' -o -name '*.cpp' | sort
+          git clone -q --depth 1 -b v6.1.5 https://invent.kde.org/plasma/kwin.git /kwin
+          cd /kwin
+          git config user.email ci@local; git config user.name ci
+          git apply --check /__w/Linuxhub/Linuxhub/kwin-patch/0001-huskwd-backend.patch && echo "PATCH OK"
+          git apply /__w/Linuxhub/Linuxhub/kwin-patch/0001-huskwd-backend.patch
 
-      - name: 逐个编译并出 Summary
+      - name: cmake 配置
+        id: cfg
+        continue-on-error: true
         run: |
-          set -o pipefail
-          SRC=build-src/src/backends/huskwd
-          INC="-I$SRC -I$SRC/wdproto -I/usr/include/KWin $(pkg-config --cflags Qt6Core Qt6Gui epoxy)"
-          mkdir -p out logs
-          : > summary.md
-          echo "## 编译结果（Playwright 无关，纯 g++）" >> summary.md
-          echo "" >> summary.md
-          echo "| 文件 | 结果 | 首条错误 |" >> summary.md
-          echo "|---|---|---|" >> summary.md
-          fail=0
-          for f in huskwd_producer huskwd_framesink huskwd_output huskwd_backend huskwd_egl_backend huskwd_layer; do
-            if g++ -std=c++20 -fPIC -c $INC "$SRC/$f.cpp" -o "out/$f.o" > "logs/$f.log" 2>&1; then
-              echo "| $f.cpp | ✅ 编过 | |" >> summary.md
+          cd /kwin
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKWIN_BUILD_X11=OFF \
+            -DKWIN_BUILD_XWAYLAND=OFF -DCMAKE_INSTALL_PREFIX=/usr 2>&1 | tail -40
+
+      - name: 只编 kwin（不编测试/effects）
+        id: build
+        continue-on-error: true
+        run: |
+          cd /kwin
+          ninja -C build kwin 2>&1 | tee /tmp/build.log | tail -60
+          echo "exit=$?"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## KWin 6.1.5 + huskwd 编译结果"
+            echo ""
+            echo "- configure: \`${{ steps.cfg.outcome }}\`"
+            echo "- build kwin: \`${{ steps.build.outcome }}\`"
+            echo ""
+            if [ -f /tmp/build.log ]; then
+              echo "### 错误（前 25 条）"
+              echo '```'
+              grep -E 'error:|错误' /tmp/build.log | head -25 || echo "(没有 error 行)"
+              echo '```'
+              echo "### huskwd 相关告警"
+              echo '```'
+              grep -i 'huskwd' /tmp/build.log | grep -E 'warning|error' | head -20 || echo "(无)"
+              echo '```'
             else
-              fail=1
-              err=$(grep -m1 -E 'error:' "logs/$f.log" | sed 's/|/\\|/g' | cut -c1-220)
-              echo "| $f.cpp | ❌ 失败 | $err |" >> summary.md
+              echo "(没走到 build 步骤)"
             fi
-          done
-          echo "" >> summary.md
-          echo "### 完整日志" >> summary.md
-          echo '```' >> summary.md
-          for f in huskwd_producer huskwd_framesink huskwd_output huskwd_backend huskwd_egl_backend huskwd_layer; do
-            echo "===== $f" >> summary.md
-            grep -E 'error:|warning:' "logs/$f.log" | head -20 >> summary.md || true
-          done
-          echo '```' >> summary.md
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"
-          echo "FAIL=$fail"
-          # 失败也要留日志，但不要让 job 变红掩盖 Summary：真正的判定看这张表
-          exit 0
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: compile-logs
-          path: logs
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: warn
