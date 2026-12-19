@@ -1,0 +1,2050 @@
+From 4cbbe6320ba2d8ee84d694a93d5a542cc3c5b88f Mon Sep 17 00:00:00 2001
+From: robloxdew <robloxdew@hotmail.com>
+Date: Sat, 19 Dec 2026 16:30:38 +0800
+Subject: [PATCH] backends/huskwd: add HuskWD (Anland) output backend
+
+---
+ src/backends/CMakeLists.txt                   |   1 +
+ src/backends/huskwd/CMakeLists.txt            |  21 ++
+ src/backends/huskwd/huskwd_backend.cpp        | 156 +++++++++
+ src/backends/huskwd/huskwd_backend.h          |  64 ++++
+ src/backends/huskwd/huskwd_egl_backend.cpp    | 143 ++++++++
+ src/backends/huskwd/huskwd_egl_backend.h      |  53 +++
+ src/backends/huskwd/huskwd_framesink.cpp      | 221 +++++++++++++
+ src/backends/huskwd/huskwd_framesink.h        |  78 +++++
+ src/backends/huskwd/huskwd_layer.cpp          | 114 +++++++
+ src/backends/huskwd/huskwd_layer.h            |  49 +++
+ src/backends/huskwd/huskwd_output.cpp         |  81 +++++
+ src/backends/huskwd/huskwd_output.h           |  54 +++
+ src/backends/huskwd/huskwd_producer.cpp       | 308 ++++++++++++++++++
+ src/backends/huskwd/huskwd_producer.h         | 109 +++++++
+ src/backends/huskwd/wdproto/common/protocol.h | 262 +++++++++++++++
+ .../huskwd/wdproto/common/socket_utils.c      | 124 +++++++
+ .../huskwd/wdproto/common/socket_utils.h      |  18 +
+ src/main_wayland.cpp                          |  11 +
+ 18 files changed, 1867 insertions(+)
+ create mode 100644 src/backends/huskwd/CMakeLists.txt
+ create mode 100644 src/backends/huskwd/huskwd_backend.cpp
+ create mode 100644 src/backends/huskwd/huskwd_backend.h
+ create mode 100644 src/backends/huskwd/huskwd_egl_backend.cpp
+ create mode 100644 src/backends/huskwd/huskwd_egl_backend.h
+ create mode 100644 src/backends/huskwd/huskwd_framesink.cpp
+ create mode 100644 src/backends/huskwd/huskwd_framesink.h
+ create mode 100644 src/backends/huskwd/huskwd_layer.cpp
+ create mode 100644 src/backends/huskwd/huskwd_layer.h
+ create mode 100644 src/backends/huskwd/huskwd_output.cpp
+ create mode 100644 src/backends/huskwd/huskwd_output.h
+ create mode 100644 src/backends/huskwd/huskwd_producer.cpp
+ create mode 100644 src/backends/huskwd/huskwd_producer.h
+ create mode 100644 src/backends/huskwd/wdproto/common/protocol.h
+ create mode 100644 src/backends/huskwd/wdproto/common/socket_utils.c
+ create mode 100644 src/backends/huskwd/wdproto/common/socket_utils.h
+
+diff --git a/src/backends/CMakeLists.txt b/src/backends/CMakeLists.txt
+index e734828..286717b 100644
+--- a/src/backends/CMakeLists.txt
++++ b/src/backends/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_subdirectory(drm)
++add_subdirectory(huskwd)
+ add_subdirectory(fakeinput)
+ add_subdirectory(libinput)
+ add_subdirectory(virtual)
+diff --git a/src/backends/huskwd/CMakeLists.txt b/src/backends/huskwd/CMakeLists.txt
+new file mode 100644
+index 0000000..699b669
+--- /dev/null
++++ b/src/backends/huskwd/CMakeLists.txt
+@@ -0,0 +1,21 @@
++# HuskWD (Anland) platform backend for LinuxHub.
++#
++# 协议层（huskwd_producer / huskwd_framesink + vendored wdproto/common）不依赖 KWin，
++# 同一个静态库也被 tools/ 下的 mocktest/smoketest 复用，所以这里只把源文件加进 kwin。
++
++set(HUSKWD_WDPROTO ${CMAKE_CURRENT_SOURCE_DIR}/wdproto)
++
++target_sources(kwin PRIVATE
++    huskwd_backend.cpp
++    huskwd_output.cpp
++    huskwd_egl_backend.cpp
++    huskwd_layer.cpp
++    huskwd_producer.cpp
++    huskwd_framesink.cpp
++    wdproto/common/socket_utils.c
++)
++
++target_include_directories(kwin PRIVATE
++    ${CMAKE_CURRENT_SOURCE_DIR}
++    ${HUSKWD_WDPROTO}
++)
+diff --git a/src/backends/huskwd/huskwd_backend.cpp b/src/backends/huskwd/huskwd_backend.cpp
+new file mode 100644
+index 0000000..232e493
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_backend.cpp
+@@ -0,0 +1,156 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "huskwd_backend.h"
++
++#include "huskwd_egl_backend.h"
++#include "huskwd_output.h"
++
++#include <QSocketNotifier>
++
++namespace KWin
++{
++
++HuskwdBackend::HuskwdBackend(const QString &socketPath, QObject *parent)
++    : OutputBackend(parent)
++    , m_socketPath(socketPath)
++{
++}
++
++HuskwdBackend::~HuskwdBackend()
++{
++}
++
++bool HuskwdBackend::initialize()
++{
++    m_producer = std::make_unique<HuskWD::Producer>();
++    if (!m_producer->connectToDaemon(m_socketPath.toStdString())) {
++        qWarning("HuskWD: cannot connect to %s", qPrintable(m_socketPath));
++        return false;
++    }
++
++    HuskWD::ScreenInfo info;
++    if (!m_producer->waitForScreenInfo(&info, 5000)) {
++        qWarning("HuskWD: no SCREEN_INFO from display daemon");
++        return false;
++    }
++    if (!m_producer->pickupChannels(5000)) {
++        qWarning("HuskWD: PICKUP_FDS failed");
++        return false;
++    }
++
++    handleScreenInfo(info);
++
++    // data 通道：BUFS_READY / 输入事件，走 Qt 事件循环，不额外开线程。
++    m_sink = std::make_unique<HuskWD::FrameSink>();
++    m_sink->bindChannels(m_producer->bufReadyEfd(), m_producer->fenceFd(), m_producer->shmFd());
++
++    auto *dataNotifier = new QSocketNotifier(m_producer->dataFd(), QSocketNotifier::Read, this);
++    connect(dataNotifier, &QSocketNotifier::activated, this, [this]() {
++        for (;;) {
++            uint32_t type = 0;
++            std::vector<uint8_t> payload;
++            std::vector<int> fds;
++            if (!m_producer->pollMessage(&type, &payload, &fds, 0)) {
++                break;
++            }
++            switch (type) {
++            case DATA_MSG_BUFS_READY: {
++                std::vector<buf_info> infos;
++                if (HuskWD::Producer::parseBufsReady(payload, &infos)) {
++                    handleBufsReady(infos, std::move(fds));
++                }
++                break;
++            }
++            case DATA_MSG_INPUT_EVENT: {
++                QList<InputEvent> events;
++                HuskWD::InputRecord rec;
++                if (HuskWD::Producer::parseInputEvent(payload, &rec)) {
++                    events.append(rec.event);
++                }
++                handleInputEvents(events);
++                break;
++            }
++            default:
++                break;
++            }
++        }
++    });
++
++    return true;
++}
++
++void HuskwdBackend::handleScreenInfo(const ScreenInfo &info)
++{
++    if (m_outputs.isEmpty()) {
++        auto *output = new HuskwdOutput(this, QStringLiteral("HuskWD-1"));
++        m_outputs.append(output);
++        Q_EMIT outputAdded(output);
++        output->applyScreenInfo(QSize(info.width, info.height), info.refreshHz, 1.0);
++        output->updateEnabled(true);
++    } else {
++        m_outputs.first()->applyScreenInfo(QSize(info.width, info.height), info.refreshHz, 1.0);
++    }
++    Q_EMIT outputsQueried();
++}
++
++void HuskwdBackend::handleBufsReady(const std::vector<buf_info> &infos, std::vector<int> fds)
++{
++    // 宿主分配缓冲、guest 只接管。换尺寸/换 consumer 时会再推一组，旧的由 sink 释放。
++    if (!m_sink->attachBuffers(std::move(fds), infos)) {
++        qWarning("HuskWD: attachBuffers failed (%zu bufs)", infos.size());
++        return;
++    }
++    for (HuskwdOutput *output : std::as_const(m_outputs)) {
++        output->scheduleRepaint();
++    }
++}
++
++void HuskwdBackend::handleInputEvents(const QList<InputEvent> &events)
++{
++    // 阶段 3 才接输入；这里只记账，避免事件被下游误判成“卡死”。
++    Q_UNUSED(events)
++}
++
++std::unique_ptr<OpenGLBackend> HuskwdBackend::createOpenGLBackend()
++{
++    return std::make_unique<HuskwdEglBackend>(this);
++}
++
++Outputs HuskwdBackend::outputs() const
++{
++    return m_outputs;
++}
++
++QList<CompositingType> HuskwdBackend::supportedCompositors() const
++{
++    return {OpenGLCompositing};
++}
++
++EglDisplay *HuskwdBackend::sceneEglDisplayObject() const
++{
++    return m_display.get();
++}
++
++void HuskwdBackend::setEglDisplay(std::unique_ptr<EglDisplay> &&display)
++{
++    m_display = std::move(display);
++}
++
++HuskWD::Producer *HuskwdBackend::producer() const
++{
++    return m_producer.get();
++}
++
++HuskWD::FrameSink *HuskwdBackend::frameSink() const
++{
++    return m_sink.get();
++}
++
++EglDisplay *HuskwdBackend::eglDisplay() const
++{
++    return m_display.get();
++}
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_backend.h b/src/backends/huskwd/huskwd_backend.h
+new file mode 100644
+index 0000000..4f6d328
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_backend.h
+@@ -0,0 +1,64 @@
++/*
++    KWin - the KDE window manager
++    HuskWD platform backend for LinuxHub (Anland display protocol).
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/outputbackend.h"
++#include "huskwd_framesink.h"
++#include "huskwd_producer.h"
++
++#include <QString>
++
++#include <memory>
++
++namespace KWin
++{
++
++class EglDisplay;
++class HuskwdOutput;
++class HuskwdEglBackend;
++
++/**
++ * OutputBackend that talks the Anland protocol over the Unix socket that the
++ * LinuxHub app hands to guest sessions via $HUSK_WD_SOCKET.
++ *
++ * Unlike Mutter (which LinuxHub patches to grow a --wd mode), KWin 6 backends
++ * are compiled into the kwin binary, not loadable plugins, so this class is
++ * registered from main_wayland.cpp as `--platform huskwd`.
++ */
++class HuskwdBackend : public OutputBackend
++{
++    Q_OBJECT
++
++public:
++    explicit HuskwdBackend(const QString &socketPath, QObject *parent = nullptr);
++    ~HuskwdBackend() override;
++
++    bool initialize() override;
++
++    std::unique_ptr<OpenGLBackend> createOpenGLBackend() override;
++    Outputs outputs() const override;
++    QList<CompositingType> supportedCompositors() const override;
++    EglDisplay *sceneEglDisplayObject() const override;
++    void setEglDisplay(std::unique_ptr<EglDisplay> &&display);
++
++    HuskWD::Producer *producer() const;
++    HuskWD::FrameSink *frameSink() const;
++    EglDisplay *eglDisplay() const;
++
++private:
++    void handleScreenInfo(const ScreenInfo &info);
++    void handleBufsReady(const std::vector<buf_info> &infos, std::vector<int> fds);
++    void handleInputEvents(const QList<InputEvent> &events);
++
++    QString m_socketPath;
++    std::unique_ptr<HuskWD::Producer> m_producer;
++    std::unique_ptr<HuskWD::FrameSink> m_sink;
++    std::unique_ptr<EglDisplay> m_display;
++    QList<HuskwdOutput *> m_outputs;
++};
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_egl_backend.cpp b/src/backends/huskwd/huskwd_egl_backend.cpp
+new file mode 100644
+index 0000000..eb0bc86
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_egl_backend.cpp
+@@ -0,0 +1,143 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "huskwd_egl_backend.h"
++
++#include "huskwd_backend.h"
++#include "huskwd_layer.h"
++#include "huskwd_output.h"
++
++#include "core/drmdevice.h"
++#include "opengl/egldisplay.h"
++#include "opengl/glutils.h"
++#include "platformsupport/scenes/opengl/basiceglsurfacetexture_wayland.h"
++
++#include <epoxy/egl.h>
++
++namespace KWin
++{
++
++HuskwdEglBackend::HuskwdEglBackend(HuskwdBackend *backend)
++    : AbstractEglBackend()
++    , m_backend(backend)
++{
++}
++
++HuskwdEglBackend::~HuskwdEglBackend()
++{
++    m_outputs.clear();
++    cleanup();
++}
++
++HuskwdBackend *HuskwdEglBackend::backend() const
++{
++    return m_backend;
++}
++
++bool HuskwdEglBackend::initializeEgl()
++{
++    initClientExtensions();
++
++    // 没有 gbm surface，走 EGL_EXT_platform_device：只需一个能导入 dma-buf 的 GL 上下文。
++    if (!m_backend->sceneEglDisplayObject()) {
++        if (!hasClientExtension(QByteArrayLiteral("EGL_EXT_platform_device"))) {
++            qWarning("HuskWD: EGL_EXT_platform_device missing");
++            return false;
++        }
++
++        EGLDeviceEXT device = EGL_NO_DEVICE_EXT;
++        PFNEGLQUERYDEVICESEXTPROC queryDevices =
++            reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT"));
++        if (!queryDevices || queryDevices(1, &device, nullptr) != EGL_TRUE) {
++            qWarning("HuskWD: eglQueryDevicesEXT failed");
++            return false;
++        }
++
++        PFNEGLGETPLATFORMDISPLAYEXTPROC getPlatformDisplay =
++            reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
++        const EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, device, nullptr);
++        if (display == EGL_NO_DISPLAY) {
++            qWarning("HuskWD: eglGetPlatformDisplayEXT(DEVICE) failed");
++            return false;
++        }
++        m_backend->setEglDisplay(EglDisplay::create(display));
++    }
++
++    EglDisplay *display = m_backend->sceneEglDisplayObject();
++    if (!display) {
++        return false;
++    }
++    setEglDisplay(display);
++    return true;
++}
++
++bool HuskwdEglBackend::initRenderingContext()
++{
++    return createContext(EGL_NO_CONFIG_KHR) && makeCurrent();
++}
++
++void HuskwdEglBackend::init()
++{
++    if (!initializeEgl()) {
++        setFailed("HuskWD: could not initialize EGL");
++        return;
++    }
++    if (!initRenderingContext()) {
++        setFailed("HuskWD: could not create GL context");
++        return;
++    }
++    if (checkGLError("Init")) {
++        setFailed("HuskWD: GL error during init");
++        return;
++    }
++
++    setSupportsBufferAge(false);
++    initWayland();
++
++    const auto outs = m_backend->outputs();
++    for (Output *output : outs) {
++        addOutput(output);
++    }
++    connect(m_backend, &OutputBackend::outputAdded, this, &HuskwdEglBackend::addOutput);
++    connect(m_backend, &OutputBackend::outputRemoved, this, &HuskwdEglBackend::removeOutput);
++}
++
++void HuskwdEglBackend::addOutput(Output *output)
++{
++    makeCurrent();
++    m_outputs[output] = std::make_unique<HuskwdLayer>(static_cast<HuskwdOutput *>(output), this);
++}
++
++void HuskwdEglBackend::removeOutput(Output *output)
++{
++    makeCurrent();
++    m_outputs.erase(output);
++}
++
++OutputLayer *HuskwdEglBackend::primaryLayer(Output *output)
++{
++    auto it = m_outputs.find(output);
++    return it == m_outputs.end() ? nullptr : it->second.get();
++}
++
++void HuskwdEglBackend::present(Output *output, const std::shared_ptr<OutputFrame> &frame)
++{
++    static_cast<HuskwdOutput *>(output)->present(frame);
++}
++
++std::pair<std::shared_ptr<GLTexture>, ColorDescription> HuskwdEglBackend::textureForOutput(Output *output) const
++{
++    auto it = m_outputs.find(output);
++    if (it == m_outputs.end()) {
++        return {nullptr, ColorDescription::sRGB};
++    }
++    return std::make_pair(it->second->texture(), ColorDescription::sRGB);
++}
++
++std::unique_ptr<SurfaceTexture> HuskwdEglBackend::createSurfaceTextureWayland(SurfacePixmap *pixmap)
++{
++    return std::make_unique<BasicEGLSurfaceTextureWayland>(this, pixmap);
++}
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_egl_backend.h b/src/backends/huskwd/huskwd_egl_backend.h
+new file mode 100644
+index 0000000..c1e8513
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_egl_backend.h
+@@ -0,0 +1,53 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "platformsupport/scenes/opengl/abstract_egl_backend.h"
++
++#include <map>
++#include <memory>
++
++namespace KWin
++{
++
++class DrmDevice;
++class HuskwdBackend;
++class HuskwdEglLayer;
++class HuskwdOutput;
++class HuskwdLayer;
++
++/**
++ * EGL backend on EGL_PLATFORM_DEVICE_EXT (a render node), not GBM.
++ *
++ * There is no gbm surface to swap: we only need a GL context that can import
++ * the host's dma-bufs and render into them.
++ */
++class HuskwdEglBackend : public AbstractEglBackend
++{
++    Q_OBJECT
++
++public:
++    explicit HuskwdEglBackend(HuskwdBackend *backend);
++    ~HuskwdEglBackend() override;
++
++    void init() override;
++    std::unique_ptr<SurfaceTexture> createSurfaceTextureWayland(SurfacePixmap *pixmap) override;
++    std::pair<std::shared_ptr<GLTexture>, ColorDescription> textureForOutput(Output *output) const override;
++    OutputLayer *primaryLayer(Output *output) override;
++    void present(Output *output, const std::shared_ptr<OutputFrame> &frame) override;
++
++    HuskwdBackend *backend() const;
++
++private:
++    bool initializeEgl();
++    bool initRenderingContext();
++    void addOutput(Output *output);
++    void removeOutput(Output *output);
++
++    HuskwdBackend *m_backend;
++    std::map<Output *, std::unique_ptr<HuskwdLayer>> m_outputs;
++};
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_framesink.cpp b/src/backends/huskwd/huskwd_framesink.cpp
+new file mode 100644
+index 0000000..591019f
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_framesink.cpp
+@@ -0,0 +1,221 @@
++/*
++ * HuskWD 帧接收端实现（阶段 1：CPU 画测试图，最小链路验证）。
++ */
++#include "huskwd_framesink.h"
++
++#include <cerrno>
++#include <cstring>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++namespace HuskWD {
++
++namespace {
++
++// 像素格式编号与宿主侧一致：wd/wd_bridge.c 的 PIXEL_FORMAT_ABGR8888 = 1。
++constexpr uint32_t kFormatAbgr8888 = 1;
++
++inline uint32_t pack(uint8_t r, uint8_t g, uint8_t b)
++{
++    // ABGR8888 小端：内存字节序 R,G,B,A
++    return (uint32_t(r)) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (0xFFu << 24);
++}
++
++}  // namespace
++
++FrameSink::~FrameSink()
++{
++    reset();
++}
++
++void FrameSink::reset()
++{
++    for (auto &s : m_slots) {
++        if (s.map && s.map != MAP_FAILED)
++            ::munmap(s.map, s.mapLen);
++        if (s.fd >= 0)
++            ::close(s.fd);
++    }
++    // 只清缓冲槽位。通道（eventfd/fence/shm）的生命周期归 Producer 管，
++    // 这里绝不能一起清 —— 否则 attachBuffers() -> reset() 会把 shm 映射掉，
++    // 之后 waitForSlot() 永远拿不到槽位号（踩过一次）。
++    m_slots.clear();
++    m_signals = 0;
++}
++
++void FrameSink::bindChannels(int bufReadyEfd, int fenceFd, int shmFd)
++{
++    m_bufReadyEfd = bufReadyEfd;
++    m_fenceFd = fenceFd;
++    if (shmFd >= 0) {
++        m_shmLen = sizeof(uint32_t);
++        void *p = ::mmap(nullptr, m_shmLen, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
++        m_shmPtr = (p == MAP_FAILED) ? nullptr : static_cast<uint32_t *>(p);
++    }
++}
++
++bool FrameSink::attachBuffers(std::vector<int> fds, const std::vector<buf_info> &infos)
++{
++    if (fds.empty() || fds.size() != infos.size())
++        return false;
++
++    reset();
++    m_slots.reserve(fds.size());
++    for (size_t i = 0; i < fds.size(); ++i) {
++        BufferSlot s;
++        s.fd = fds[i];
++        s.info = infos[i];
++        m_slots.push_back(s);
++    }
++    return true;
++}
++
++bool FrameSink::mapBuffers()
++{
++    for (auto &s : m_slots) {
++        if (s.fd < 0)
++            return false;
++        // 槽位总字节 = stride * height + offset（stride 是**行跨距**，不是 width*4，
++        // 用错会得到斜条纹，参考 display_daemon.c 里旧尺寸导致花屏的注释）。
++        s.mapLen = size_t(s.info.stride) * size_t(s.info.height) + size_t(s.info.offset);
++        void *p = ::mmap(nullptr, s.mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, 0);
++        if (p == MAP_FAILED) {
++            s.map = nullptr;
++            return false;
++        }
++        s.map = p;
++    }
++    return true;
++}
++
++const BufferSlot *FrameSink::slot(int i) const
++{
++    if (i < 0 || size_t(i) >= m_slots.size())
++        return nullptr;
++    return &m_slots[size_t(i)];
++}
++
++int FrameSink::waitForSlot(int timeoutMs)
++{
++    if (m_bufReadyEfd < 0 || !m_shmPtr)
++        return -1;
++
++    pollfd pfd {m_bufReadyEfd, POLLIN, 0};
++    if (::poll(&pfd, 1, timeoutMs) <= 0)
++        return -1;
++
++    eventfd_t val = 0;
++    if (::eventfd_read(m_bufReadyEfd, &val) < 0)
++        return -1;
++
++    m_signals += val;
++    uint32_t idx = *m_shmPtr;  // 宿主在 eventfd_write 之前写入
++    if (idx >= m_slots.size())
++        return -1;
++    return int(idx);
++}
++
++bool FrameSink::drawTestPattern(int slotIndex, uint64_t frameIndex)
++{
++    const BufferSlot *s = slot(slotIndex);
++    if (!s || !s->map)
++        return false;
++
++    if (s->info.format != kFormatAbgr8888) {
++        // 只实现了 ABGR8888；其它格式（如 RGBX/RGBA）留给阶段 2 用 EGL 处理。
++        return false;
++    }
++
++    const uint32_t w = s->info.width;
++    const uint32_t h = s->info.height;
++    const size_t stridePx = size_t(s->info.stride) / 4;
++    uint32_t *base = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(s->map) + s->info.offset);
++
++    // 彩条：8 段，SMPTE 风格
++    static const uint32_t bars[8] = {
++        pack(192, 192, 192), pack(192, 192, 0), pack(0, 192, 192), pack(0, 192, 0),
++        pack(192, 0, 192), pack(192, 0, 0), pack(0, 0, 192), pack(16, 16, 16),
++    };
++    const uint32_t barW = w / 8;
++    const uint32_t motionX = uint32_t(frameIndex * 8) % (w ? w : 1);
++
++    for (uint32_t y = 0; y < h; ++y) {
++        uint32_t *row = base + size_t(y) * stridePx;
++        for (uint32_t x = 0; x < w; ++x) {
++            uint32_t v;
++            if (y < h / 8) {
++                v = bars[(x / (barW ? barW : 1)) % 8];
++            } else if (y > h - h / 8) {
++                // 底部 1/8 是灰度渐变，用来一眼看出 stride / 位深错位
++                uint8_t g = uint8_t((uint64_t(x) * 255) / (w ? w : 1));
++                v = pack(g, g, g);
++            } else {
++                v = pack(24, 24, 28);
++            }
++            // 移动竖线：证明每帧真的在换内容，不是卡在首帧
++            if (x >= motionX && x < motionX + 6)
++                v = pack(255, 255, 255);
++            row[x] = v;
++        }
++    }
++
++    // 边框：2px 白框，检查 offset/stride 是否把画面写歪
++    for (uint32_t y = 0; y < h; ++y) {
++        uint32_t *row = base + size_t(y) * stridePx;
++        if (y < 2 || y + 2 >= h) {
++            for (uint32_t x = 0; x < w; ++x)
++                row[x] = pack(255, 255, 255);
++        } else {
++            for (uint32_t x = 0; x < 2 && x < w; ++x) {
++                row[x] = pack(255, 255, 255);
++                row[w - 1 - x] = pack(255, 255, 255);
++            }
++        }
++    }
++    return true;
++}
++
++bool FrameSink::signalFrameDone(int slotIndex, int fenceFd)
++{
++    if (m_fenceFd < 0)
++        return false;
++
++    // 帧完成消息 = 1 字节（槽位号），fence 走 SCM_RIGHTS，和 refresh_done_ex2() 对齐。
++    unsigned char payload = static_cast<unsigned char>(slotIndex & 0xFF);
++    iovec iov {&payload, 1};
++
++    union {
++        char buf[CMSG_SPACE(sizeof(int))];
++        cmsghdr align;
++    } cmsg;
++    std::memset(&cmsg, 0, sizeof(cmsg));
++
++    msghdr msg {};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    if (fenceFd >= 0) {
++        msg.msg_control = cmsg.buf;
++        msg.msg_controllen = CMSG_SPACE(sizeof(int));
++        cmsghdr *c = CMSG_FIRSTHDR(&msg);
++        c->cmsg_level = SOL_SOCKET;
++        c->cmsg_type = SCM_RIGHTS;
++        c->cmsg_len = CMSG_LEN(sizeof(int));
++        std::memcpy(CMSG_DATA(c), &fenceFd, sizeof(int));
++    }
++
++    ssize_t n;
++    do {
++        n = ::sendmsg(m_fenceFd, &msg, MSG_NOSIGNAL);
++    } while (n < 0 && errno == EINTR);
++
++    if (fenceFd >= 0)
++        ::close(fenceFd);  // SCM_RIGHTS 已把 fd 复制给对端
++
++    return n == 1;
++}
++
++}  // namespace HuskWD
+diff --git a/src/backends/huskwd/huskwd_framesink.h b/src/backends/huskwd/huskwd_framesink.h
+new file mode 100644
+index 0000000..e44809c
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_framesink.h
+@@ -0,0 +1,78 @@
++/*
++ * HuskWD 帧接收端（producer 侧的“上屏”半部分）：接住宿主推过来的 dma-buf 环，
++ * 按宿主的选择信号渲染，再把“这一帧画完了”回给宿主。
++ *
++ * 时序（依据 wdproto/libdisplay_consumer/display_consumer.c）：
++ *
++ *   consumer: push_dmabufs(fds, buf_info[])  ->  DATA_MSG_BUFS_READY（含 dma-buf fd）
++ *   consumer: select_dmabuf(idx)             ->  *shm = idx;  buf_ready_efd +1
++ *   producer: eventfd 读到计数 -> 读 shm 得 idx -> 往第 idx 个 buffer 里画
++ *   producer: signalFrameDone(idx, fence)    ->  fence 通道 1 字节 = idx（可带 SCM_RIGHTS fence）
++ *
++ * 缓冲**由宿主（Android 侧）分配并推过来**，guest 侧不做 gbm 分配 —— 这点和
++ * mutter --wd 的实现一致，也是阶段 1 能只靠 mmap 出画面的原因。
++ *
++ * GPL-3.0（与上游 Anland 组件一致）。
++ */
++#ifndef HUSKWD_FRAMESINK_H
++#define HUSKWD_FRAMESINK_H
++
++#include <cstdint>
++#include <vector>
++
++#include "common/protocol.h"
++
++namespace HuskWD {
++
++struct BufferSlot {
++    int fd = -1;
++    buf_info info {};
++    void *map = nullptr;
++    size_t mapLen = 0;
++};
++
++class FrameSink {
++public:
++    FrameSink() = default;
++    ~FrameSink();
++
++    FrameSink(const FrameSink &) = delete;
++    FrameSink &operator=(const FrameSink &) = delete;
++
++    /// 装上一组宿主推来的 dma-buf。fds 的所有权转交本对象。
++    bool attachBuffers(std::vector<int> fds, const std::vector<buf_info> &infos);
++
++    /// 把每个槽位 mmap 到本进程（阶段 1 用 CPU 画测试图；阶段 2 换成 EGL 导入）。
++    bool mapBuffers();
++
++    /// 阻塞等宿主的选择信号；返回槽位下标，超时/断链返回 -1。
++    int waitForSlot(int timeoutMs);
++
++    /// 在指定槽位画一帧测试图（彩条 + 移动竖线 + 分辨率刻度），返回 false 表示槽位无效。
++    bool drawTestPattern(int slot, uint64_t frameIndex);
++
++    /// 告诉宿主这一帧已完成；fenceFd >= 0 时随消息带走（调用方不再持有）。
++    bool signalFrameDone(int slot, int fenceFd = -1);
++
++    /// 宿主换尺寸/换 consumer 时重建缓冲。
++    void reset();
++
++    size_t count() const { return m_slots.size(); }
++    const BufferSlot *slot(int i) const;
++
++private:
++    std::vector<BufferSlot> m_slots;
++    int m_bufReadyEfd = -1;
++    int m_fenceFd = -1;
++    volatile uint32_t *m_shmPtr = nullptr;
++    size_t m_shmLen = 0;
++    uint64_t m_signals = 0;
++
++public:
++    /// 由 Producer 在 pickupDataFds 之后注入 fd 槽位（顺序见 display_consumer.c send_hello_fds）。
++    void bindChannels(int bufReadyEfd, int fenceFd, int shmFd);
++};
++
++}  // namespace HuskWD
++
++#endif  // HUSKWD_FRAMESINK_H
+diff --git a/src/backends/huskwd/huskwd_layer.cpp b/src/backends/huskwd/huskwd_layer.cpp
+new file mode 100644
+index 0000000..cf8ed5c
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_layer.cpp
+@@ -0,0 +1,114 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "huskwd_layer.h"
++
++#include "huskwd_backend.h"
++#include "huskwd_egl_backend.h"
++#include "huskwd_framesink.h"
++#include "huskwd_output.h"
++
++#include "core/drmdevice.h"
++#include "opengl/glframebuffer.h"
++#include "opengl/gltexture.h"
++#include "opengl/glutils.h"
++
++#include <drm_fourcc.h>
++
++namespace KWin
++{
++
++static DmaBufAttributes toDmaBufAttributes(const HuskWD::BufferSlot &slot)
++{
++    DmaBufAttributes attributes;
++    attributes.planeCount = 1;
++    attributes.width = int(slot.info.width);
++    attributes.height = int(slot.info.height);
++    // 宿主协议：PIXEL_FORMAT_ABGR8888 = 1（见 app/src/main/cpp/wd/wd_bridge.c）
++    attributes.format = DRM_FORMAT_ABGR8888;
++    attributes.modifier = slot.info.modifier ? slot.info.modifier : DRM_FORMAT_MOD_LINEAR;
++    attributes.fd[0] = FileDescriptor(::dup(slot.fd));
++    attributes.offset[0] = slot.info.offset;
++    attributes.pitch[0] = slot.info.stride;
++    return attributes;
++}
++
++HuskwdLayer::HuskwdLayer(HuskwdOutput *output, HuskwdEglBackend *backend)
++    : OutputLayer(output)
++    , m_backend(backend)
++{
++}
++
++std::optional<OutputLayerBeginFrameInfo> HuskwdLayer::doBeginFrame()
++{
++    HuskWD::FrameSink *sink = m_backend->backend()->frameSink();
++    if (!sink || sink->count() == 0) {
++        return std::nullopt;
++    }
++
++    m_backend->makeCurrent();
++
++    // 等宿主把某个槽位交给我们（宿主自己 select 好缓冲，再在 eventfd 上 +1）。
++    m_slot = sink->waitForSlot(100);
++    if (m_slot < 0) {
++        return std::nullopt;
++    }
++
++    const HuskWD::BufferSlot *slot = sink->slot(m_slot);
++    if (!slot) {
++        return std::nullopt;
++    }
++
++    m_texture = m_backend->importDmaBufAsTexture(toDmaBufAttributes(*slot));
++    if (!m_texture) {
++        qWarning("HuskWD: importDmaBufAsTexture failed for slot %d", m_slot);
++        return std::nullopt;
++    }
++
++    m_framebuffer = std::make_unique<GLFramebuffer>(m_texture.get(), GLFramebuffer::NoAttachment);
++
++    return OutputLayerBeginFrameInfo{
++        .renderTarget = RenderTarget(m_framebuffer.get()),
++        .repaint = infiniteRegion(),
++    };
++}
++
++bool HuskwdLayer::doEndFrame(const QRegion &renderedRegion, const QRegion &damagedRegion, OutputFrame *frame)
++{
++    Q_UNUSED(renderedRegion)
++    Q_UNUSED(damagedRegion)
++    Q_UNUSED(frame)
++
++    glFlush();
++
++    HuskWD::FrameSink *sink = m_backend->backend()->frameSink();
++    if (!sink || m_slot < 0) {
++        return false;
++    }
++
++    // fence 通道上回 1 字节槽位号 —— 这条消息本身就是“这帧画完了”。
++    if (!sink->signalFrameDone(m_slot, -1)) {
++        qWarning("HuskWD: signalFrameDone(%d) failed", m_slot);
++        return false;
++    }
++    m_slot = -1;
++    return true;
++}
++
++std::shared_ptr<GLTexture> HuskwdLayer::texture() const
++{
++    return m_texture;
++}
++
++DrmDevice *HuskwdLayer::scanoutDevice() const
++{
++    return m_backend->drmDevice();
++}
++
++QHash<uint32_t, QList<uint64_t>> HuskwdLayer::supportedDrmFormats() const
++{
++    return m_backend->supportedFormats();
++}
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_layer.h b/src/backends/huskwd/huskwd_layer.h
+new file mode 100644
+index 0000000..86445c1
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_layer.h
+@@ -0,0 +1,49 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/outputlayer.h"
++
++#include <QHash>
++#include <QList>
++
++#include <memory>
++
++namespace KWin
++{
++
++class GLFramebuffer;
++class GLTexture;
++class HuskwdEglBackend;
++class HuskwdOutput;
++
++/**
++ * Renders straight into the dma-buf the app handed us.
++ *
++ * KWin's usual path allocates its own swapchain (gbm / EGL). Here the buffers
++ * are owned by the Android side, so we import each one as an EGLImage and wrap
++ * it in a framebuffer; the "swapchain" is just the host's buffer ring and the
++ * slot index arrives on the buf_ready eventfd.
++ */
++class HuskwdLayer : public OutputLayer
++{
++public:
++    HuskwdLayer(HuskwdOutput *output, HuskwdEglBackend *backend);
++
++    std::optional<OutputLayerBeginFrameInfo> doBeginFrame() override;
++    bool doEndFrame(const QRegion &renderedRegion, const QRegion &damagedRegion, OutputFrame *frame) override;
++
++    std::shared_ptr<GLTexture> texture() const;
++    DrmDevice *scanoutDevice() const override;
++    QHash<uint32_t, QList<uint64_t>> supportedDrmFormats() const override;
++
++private:
++    HuskwdEglBackend *const m_backend;
++    int m_slot = -1;
++    std::shared_ptr<GLTexture> m_texture;
++    std::unique_ptr<GLFramebuffer> m_framebuffer;
++};
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_output.cpp b/src/backends/huskwd/huskwd_output.cpp
+new file mode 100644
+index 0000000..88c54de
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_output.cpp
+@@ -0,0 +1,81 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "huskwd_output.h"
++
++#include "huskwd_backend.h"
++
++#include "core/renderloop.h"
++#include "utils/softwarevsyncmonitor.h"
++
++namespace KWin
++{
++
++HuskwdOutput::HuskwdOutput(HuskwdBackend *backend, const QString &name)
++    : Output(backend)
++    , m_backend(backend)
++    , m_renderLoop(std::make_unique<RenderLoop>(this))
++    , m_vsyncMonitor(SoftwareVsyncMonitor::create())
++{
++    connect(m_vsyncMonitor.get(), &VsyncMonitor::vblankOccurred, this, &HuskwdOutput::vblank);
++
++    setInformation(Information{
++        .name = name,
++        .internal = true,
++    });
++}
++
++HuskwdOutput::~HuskwdOutput()
++{
++}
++
++RenderLoop *HuskwdOutput::renderLoop() const
++{
++    return m_renderLoop.get();
++}
++
++void HuskwdOutput::applyScreenInfo(const QSize &pixelSize, uint32_t refreshRateHz, qreal scale)
++{
++    const uint32_t refresh = refreshRateHz > 0 ? refreshRateHz * 1000u : 60000u;
++    m_renderLoop->setRefreshRate(refresh);
++    m_vsyncMonitor->setRefreshRate(refresh);
++
++    auto mode = std::make_shared<OutputMode>(pixelSize, m_vsyncMonitor->refreshRate());
++
++    State next = m_state;
++    next.position = QPoint(0, 0);
++    next.scale = scale;
++    next.modes = {mode};
++    next.currentMode = mode;
++    setState(next);
++}
++
++void HuskwdOutput::updateEnabled(bool enabled)
++{
++    State next = m_state;
++    next.enabled = enabled;
++    setState(next);
++}
++
++void HuskwdOutput::scheduleRepaint()
++{
++    m_renderLoop->scheduleRepaint();
++}
++
++void HuskwdOutput::present(const std::shared_ptr<OutputFrame> &frame)
++{
++    m_frame = frame;
++    m_vsyncMonitor->arm();
++    Q_EMIT outputChange(frame->damage());
++}
++
++void HuskwdOutput::vblank(std::chrono::nanoseconds timestamp)
++{
++    if (m_frame) {
++        m_frame->presented(timestamp, PresentationMode::VSync);
++        m_frame.reset();
++    }
++}
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_output.h b/src/backends/huskwd/huskwd_output.h
+new file mode 100644
+index 0000000..c4ce86c
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_output.h
+@@ -0,0 +1,54 @@
++/*
++    KWin - the KDE window manager
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/output.h"
++
++#include <QPoint>
++#include <QSize>
++
++#include <memory>
++
++namespace KWin
++{
++
++class HuskwdBackend;
++class RenderLoop;
++class SoftwareVsyncMonitor;
++class OutputFrame;
++
++/**
++ * One guest "screen", driven by CTRL_MSG_SCREEN_INFO.
++ *
++ * Refresh cadence is host driven: the app decides when the next dma-buf is
++ * ready, so present() only completes the frame bookkeeping and re-arms the
++ * render loop.
++ */
++class HuskwdOutput : public Output
++{
++    Q_OBJECT
++
++public:
++    HuskwdOutput(HuskwdBackend *backend, const QString &name);
++    ~HuskwdOutput() override;
++
++    RenderLoop *renderLoop() const override;
++
++    void present(const std::shared_ptr<OutputFrame> &frame);
++    void applyScreenInfo(const QSize &pixelSize, uint32_t refreshRateHz, qreal scale);
++    void updateEnabled(bool enabled);
++    /// 宿主推来新缓冲 / 尺寸变化后，催一下合成器重新出帧。
++    void scheduleRepaint();
++
++private:
++    void vblank(std::chrono::nanoseconds timestamp);
++
++    HuskwdBackend *m_backend;
++    std::unique_ptr<RenderLoop> m_renderLoop;
++    std::unique_ptr<SoftwareVsyncMonitor> m_vsyncMonitor;
++    std::shared_ptr<OutputFrame> m_frame;
++};
++
++} // namespace KWin
+diff --git a/src/backends/huskwd/huskwd_producer.cpp b/src/backends/huskwd/huskwd_producer.cpp
+new file mode 100644
+index 0000000..b507784
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_producer.cpp
+@@ -0,0 +1,308 @@
++/*
++ * HuskWD producer 侧客户端实现。协议依据见 huskwd_producer.h 文件头。
++ *
++ * 完成度：
++ *   [对齐] hello / screen_info / pickup_fds / fds_ready 的握手顺序与帧格式
++ *   [对齐] 5 个 fd 的槽位语义（display_consumer.c send_hello_fds 注释）
++ *   [对齐] BUFS_READY（fds + N*buf_info）、INPUT_EVENT（含变长 payload）
++ *   [待验证] 多 host 端（远程编码器）场景下的 fd 数量；当前按 consumer 侧 5 个实现
++ */
++#include "huskwd_producer.h"
++
++#include <cerrno>
++#include <cstring>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace HuskWD {
++
++namespace {
++constexpr int kMaxFds = MAX_BUFS + 8;  // broker 用 MAX_FDS 投递，这里给足余量
++}
++
++Producer::~Producer()
++{
++    close();
++}
++
++void Producer::close()
++{
++    const int fds[] = {m_bufReadyEfd, m_fenceFd, m_dataFd, m_shmFd, m_audioFd, m_ctrlFd};
++    for (int fd : fds)
++        if (fd >= 0)
++            ::close(fd);
++    m_bufReadyEfd = m_fenceFd = m_dataFd = m_shmFd = m_audioFd = m_ctrlFd = -1;
++    m_hasScreen = false;
++}
++
++bool Producer::connectToDaemon(const std::string &socketPath)
++{
++    close();
++    m_ctrlFd = connect_unix(socketPath.c_str());
++    if (m_ctrlFd < 0)
++        return false;
++
++    // broker 在 accept 时读首条 ctrl_msg 判定角色，PRODUCER_HELLO 必须是第一条。
++    ctrl_msg hello {};
++    hello.type = CTRL_MSG_PRODUCER_HELLO;
++    hello.size = 0;
++    return send_all(m_ctrlFd, &hello, sizeof(hello)) == 0;
++}
++
++bool Producer::recvCtrl(ctrl_msg *hdr, std::vector<uint8_t> *payload, std::vector<int> *fds,
++                        int timeoutMs)
++{
++    pollfd pfd {m_ctrlFd, POLLIN, 0};
++    if (::poll(&pfd, 1, timeoutMs) <= 0)
++        return false;
++
++    int rawFds[kMaxFds];
++    int fdCount = 0;
++    if (recv_fds(m_ctrlFd, hdr, sizeof(*hdr), rawFds, kMaxFds, &fdCount) <= 0)
++        return false;
++
++    if (payload) {
++        payload->assign(hdr->size, 0);
++        if (hdr->size > 0 && recv_all(m_ctrlFd, payload->data(), hdr->size) < 0) {
++            for (int i = 0; i < fdCount; ++i)
++                ::close(rawFds[i]);
++            return false;
++        }
++    }
++    if (fds) {
++        fds->assign(rawFds, rawFds + fdCount);
++    } else {
++        for (int i = 0; i < fdCount; ++i)
++            ::close(rawFds[i]);
++    }
++    return true;
++}
++
++bool Producer::waitForScreenInfo(ScreenInfo *out, int timeoutMs)
++{
++    if (m_hasScreen) {
++        if (out)
++            *out = m_screen;
++        return true;
++    }
++
++    const int step = 100;
++    int elapsed = 0;
++    while (elapsed < timeoutMs) {
++        ctrl_msg hdr {};
++        std::vector<uint8_t> payload;
++        std::vector<int> fds;
++        if (!recvCtrl(&hdr, &payload, &fds, step)) {
++            elapsed += step;
++            continue;
++        }
++        for (int fd : fds)
++            ::close(fd);
++
++        if (hdr.type == CTRL_MSG_SCREEN_INFO && payload.size() == sizeof(screen_info)) {
++            screen_info si {};
++            std::memcpy(&si, payload.data(), sizeof(si));
++            m_screen.width = si.width;
++            m_screen.height = si.height;
++            m_screen.format = si.format;
++            m_screen.refreshHz = si.refresh;
++            m_hasScreen = true;
++            if (out)
++                *out = m_screen;
++            return true;
++        }
++        // consumer 换了尺寸：broker 会推进 fallback 并随后补发新的 SCREEN_INFO。
++        if (hdr.type == CTRL_MSG_CONSUMER_CHANGED)
++            m_hasScreen = false;
++    }
++    return false;
++}
++
++bool Producer::pickupChannels(int timeoutMs)
++{
++    if (m_ctrlFd < 0)
++        return false;
++
++    ctrl_msg req {};
++    req.type = CTRL_MSG_PICKUP_FDS;
++    req.size = 0;
++    if (send_all(m_ctrlFd, &req, sizeof(req)) < 0)
++        return false;
++
++    const int step = 100;
++    int elapsed = 0;
++    while (elapsed < timeoutMs) {
++        ctrl_msg hdr {};
++        std::vector<int> fds;
++        if (!recvCtrl(&hdr, nullptr, &fds, step)) {
++            elapsed += step;
++            continue;
++        }
++        if (hdr.type == CTRL_MSG_FDS_READY) {
++            if (fds.size() < 5) {
++                for (int fd : fds)
++                    ::close(fd);
++                return false;
++            }
++            m_bufReadyEfd = fds[0];
++            m_fenceFd = fds[1];
++            m_dataFd = fds[2];
++            m_shmFd = fds[3];
++            m_audioFd = fds[4];
++            // 多余的 fd（未来扩展）直接关掉，避免泄漏
++            for (size_t i = 5; i < fds.size(); ++i)
++                ::close(fds[i]);
++            return true;
++        }
++        for (int fd : fds)
++            ::close(fd);
++        if (hdr.type == CTRL_MSG_REJECT)
++            return false;
++    }
++    return false;
++}
++
++bool Producer::pollMessage(uint32_t *type, std::vector<uint8_t> *payload,
++                           std::vector<int> *fds, int timeoutMs)
++{
++    if (m_dataFd < 0)
++        return false;
++
++    pollfd pfd {m_dataFd, POLLIN, 0};
++    if (::poll(&pfd, 1, timeoutMs) <= 0)
++        return false;
++
++    // 头 + 可能的 SCM_RIGHTS（BUFS_READY 带 dma-buf fd）必须用 recvmsg 一次收。
++    data_msg hdr {};
++    union {
++        char buf[CMSG_SPACE(sizeof(int) * MAX_BUFS)];
++        cmsghdr align;
++    } cmsg;
++    std::memset(&cmsg, 0, sizeof(cmsg));
++
++    iovec iov {&hdr, sizeof(hdr)};
++    msghdr msg {};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = cmsg.buf;
++    msg.msg_controllen = sizeof(cmsg.buf);
++
++    ssize_t n;
++    do {
++        n = ::recvmsg(m_dataFd, &msg, MSG_CMSG_CLOEXEC);
++    } while (n < 0 && errno == EINTR);
++    if (n != ssize_t(sizeof(hdr)))
++        return false;
++
++    if (fds) {
++        fds->clear();
++        for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
++            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
++                const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                const int *p = reinterpret_cast<const int *>(CMSG_DATA(c));
++                fds->insert(fds->end(), p, p + count);
++            }
++        }
++    } else {
++        for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
++            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
++                const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                const int *p = reinterpret_cast<const int *>(CMSG_DATA(c));
++                for (size_t i = 0; i < count; ++i)
++                    ::close(p[i]);
++            }
++        }
++    }
++
++    if (payload) {
++        payload->assign(hdr.size, 0);
++        if (hdr.size > 0 && recv_all(m_dataFd, payload->data(), hdr.size) < 0)
++            return false;
++    } else if (hdr.size > 0) {
++        std::vector<uint8_t> scratch(hdr.size);
++        if (recv_all(m_dataFd, scratch.data(), hdr.size) < 0)
++            return false;
++    }
++
++    if (type)
++        *type = hdr.type;
++    return true;
++}
++
++bool Producer::parseBufsReady(const std::vector<uint8_t> &payload, std::vector<buf_info> *out)
++{
++    if (payload.empty() || payload.size() % sizeof(buf_info) != 0)
++        return false;
++    const size_t n = payload.size() / sizeof(buf_info);
++    out->resize(n);
++    std::memcpy(out->data(), payload.data(), n * sizeof(buf_info));
++    return true;
++}
++
++bool Producer::parseInputEvent(const std::vector<uint8_t> &payload, InputRecord *out)
++{
++    if (payload.size() < sizeof(InputEvent))
++        return false;
++
++    std::memcpy(&out->event, payload.data(), sizeof(InputEvent));
++    out->type = out->event.type;
++
++    size_t extraLen = 0;
++    switch (out->type) {
++    case INPUT_TYPE_CLIPBOARD:
++        extraLen = out->event.clipboard.size;
++        break;
++    case INPUT_TYPE_TEXT_INPUT:
++        extraLen = out->event.text_input.size;
++        break;
++    default:
++        break;
++    }
++    if (extraLen > payload.size() - sizeof(InputEvent))
++        return false;
++    out->extra.assign(payload.begin() + sizeof(InputEvent),
++                      payload.begin() + sizeof(InputEvent) + extraLen);
++    return true;
++}
++
++bool Producer::setConsumerVar(uint32_t var, uint32_t value)
++{
++    if (m_dataFd < 0)
++        return false;
++
++    OutputEvent ev {};
++    ev.type = OUTPUT_TYPE_SET_CONSUMER_VAR;
++    ev.set_consumer_var.var = var;
++    ev.set_consumer_var.value = value;
++
++    data_msg hdr {};
++    hdr.type = DATA_MSG_OUTPUT_EVENT;
++    hdr.size = sizeof(ev);
++
++    std::vector<uint8_t> buf(sizeof(hdr) + sizeof(ev));
++    std::memcpy(buf.data(), &hdr, sizeof(hdr));
++    std::memcpy(buf.data() + sizeof(hdr), &ev, sizeof(ev));
++    return send_all(m_dataFd, buf.data(), buf.size()) == 0;
++}
++
++bool Producer::requestResource(uint32_t serviceType)
++{
++    if (m_dataFd < 0)
++        return false;
++
++    OutputEvent ev {};
++    ev.type = OUTPUT_TYPE_RESOURCES_REQUEST;
++    ev.resources_request.type = serviceType;
++
++    data_msg hdr {};
++    hdr.type = DATA_MSG_OUTPUT_EVENT;
++    hdr.size = sizeof(ev);
++
++    std::vector<uint8_t> buf(sizeof(hdr) + sizeof(ev));
++    std::memcpy(buf.data(), &hdr, sizeof(hdr));
++    std::memcpy(buf.data() + sizeof(hdr), &ev, sizeof(ev));
++    return send_all(m_dataFd, buf.data(), buf.size()) == 0;
++}
++
++}  // namespace HuskWD
+diff --git a/src/backends/huskwd/huskwd_producer.h b/src/backends/huskwd/huskwd_producer.h
+new file mode 100644
+index 0000000..0c7bb9e
+--- /dev/null
++++ b/src/backends/huskwd/huskwd_producer.h
+@@ -0,0 +1,109 @@
++/*
++ * HuskWD producer 侧客户端（KWin 平台插件使用）。
++ *
++ * 协议依据：
++ *   app/src/main/cpp/wdproto/common/protocol.h
++ *   app/src/main/cpp/wdproto/libdisplay_daemon/display_daemon.c（broker 握手）
++ *   app/src/main/cpp/wdproto/libdisplay_consumer/display_consumer.c（fd 槽位语义）
++ *
++ * fd 槽位顺序（**权威定义**在 display_consumer.c 的 send_hello_fds() 注释里）：
++ *   { 0: buf_ready(efd), 1: fence(stream), 2: data(stream), 3: shm(memfd uint32), 4: audio(SEQPACKET) }
++ *   方向：data = 宿主→guest（输入事件、BUFS_READY）；fence = guest→宿主（每帧一条）；
++ *         buf_ready = 宿主→guest 的节拍（写了 shm 里的槽位号后 +1）。
++ *
++ * 本文件不依赖 KWin / Mutter，只依赖 wdproto/common/，目标是被两边共用。
++ * GPL-3.0。
++ */
++#ifndef HUSKWD_PRODUCER_H
++#define HUSKWD_PRODUCER_H
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "common/protocol.h"
++// wdproto 的 socket 工具是 C 代码，C++ 侧必须按 C 链接，否则链接期符号对不上。
++extern "C" {
++#include "common/socket_utils.h"
++}
++
++namespace HuskWD {
++
++struct ScreenInfo {
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t format = 0;
++    uint32_t refreshHz = 0;
++};
++
++struct InputRecord {
++    uint32_t type = 0;
++    InputEvent event {};
++    std::vector<uint8_t> extra;  ///< clipboard / text_input 的变长数据
++};
++
++class Producer {
++public:
++    Producer() = default;
++    ~Producer();
++
++    Producer(const Producer &) = delete;
++    Producer &operator=(const Producer &) = delete;
++
++    /// 连接 broker（HUSK_WD_SOCKET），发 PRODUCER_HELLO。
++    bool connectToDaemon(const std::string &socketPath);
++
++    /// 等 SCREEN_INFO。broker 的顺序约束：先 screen_info，再 FDS_READY。
++    bool waitForScreenInfo(ScreenInfo *out, int timeoutMs = 3000);
++
++    /// 向 broker 要 5 个 fd（PICKUP_FDS → FDS_READY + SCM_RIGHTS）。
++    /// 拿到后按槽位语义存起来，用下面几个访问器取。
++    bool pickupChannels(int timeoutMs = 3000);
++
++    int bufReadyEfd() const { return m_bufReadyEfd; }
++    int fenceFd() const { return m_fenceFd; }
++    int dataFd() const { return m_dataFd; }
++    int shmFd() const { return m_shmFd; }
++    int audioFd() const { return m_audioFd; }
++    bool channelsReady() const { return m_dataFd >= 0 && m_fenceFd >= 0; }
++
++    /// 从 data 通道读一条消息（timeoutMs 控制阻塞；0 = 立即返回）。
++    /// dma-buf 的 fd 随 BUFS_READY 的 **消息头** 用 SCM_RIGHTS 送来，所以这里必须用
++    /// recvmsg 收头，fds 通过 fds 参数返回（调用方接管所有权）。payload 再用 recv 读。
++    bool pollMessage(uint32_t *type, std::vector<uint8_t> *payload, std::vector<int> *fds,
++                     int timeoutMs = 0);
++
++    /// 解析 DATA_MSG_BUFS_READY：payload = N * buf_info。
++    static bool parseBufsReady(const std::vector<uint8_t> &payload, std::vector<buf_info> *out);
++
++    /// 解析 INPUT_EVENT（含 clipboard / text_input 的变长 payload）。
++    static bool parseInputEvent(const std::vector<uint8_t> &payload, InputRecord *out);
++
++    /// 上报 consumer 侧运行时开关（OUTPUT_TYPE_SET_CONSUMER_VAR）。
++    bool setConsumerVar(uint32_t var, uint32_t value);
++
++    /// 索要一个宿主服务 fd（如相机，SERVICE_TYPE_CAMERA）。
++    bool requestResource(uint32_t serviceType);
++
++    void close();
++
++private:
++    int m_ctrlFd = -1;
++    int m_bufReadyEfd = -1;
++    int m_fenceFd = -1;
++    int m_dataFd = -1;
++    int m_shmFd = -1;
++    int m_audioFd = -1;
++    ScreenInfo m_screen;
++    bool m_hasScreen = false;
++
++    bool recvCtrl(ctrl_msg *hdr, std::vector<uint8_t> *payload, std::vector<int> *fds,
++                  int timeoutMs);
++
++public:
++    const ScreenInfo &screen() const { return m_screen; }
++};
++
++}  // namespace HuskWD
++
++#endif  // HUSKWD_PRODUCER_H
+diff --git a/src/backends/huskwd/wdproto/common/protocol.h b/src/backends/huskwd/wdproto/common/protocol.h
+new file mode 100644
+index 0000000..f13e238
+--- /dev/null
++++ b/src/backends/huskwd/wdproto/common/protocol.h
+@@ -0,0 +1,262 @@
++#ifndef DISPLAY_PROTOCOL_H
++#define DISPLAY_PROTOCOL_H
++
++#include <stdint.h>
++#include <sys/types.h>
++
++#define CTRL_MSG_CONSUMER_HELLO  1
++#define CTRL_MSG_PRODUCER_HELLO  2
++#define CTRL_MSG_SCREEN_INFO     7
++#define CTRL_MSG_REJECT          8
++#define CTRL_MSG_PICKUP_FDS      9
++#define CTRL_MSG_FDS_READY      10
++#define CTRL_MSG_CONSUMER_CHANGED 11
++
++#define DATA_MSG_BUF_READY       100
++#define DATA_MSG_REFRESH_DONE    101
++#define DATA_MSG_INPUT_EVENT     102
++#define DATA_MSG_OUTPUT_EVENT    103
++#define DATA_MSG_INPUT_EXTEND_FDS  104
++#define DATA_MSG_BUFS_READY      200
++
++#define MAX_BUFS 20
++
++struct ctrl_msg {
++    uint32_t type;
++    uint32_t size;
++    uint8_t  payload[];
++} __attribute__((packed));
++
++struct data_msg {
++    uint32_t type;
++    uint32_t size;
++    uint8_t  payload[];
++} __attribute__((packed));
++
++struct screen_info {
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++    uint32_t refresh;
++} __attribute__((packed));
++
++struct buf_info {
++    uint32_t stride;
++    uint32_t width;      /* buffer logical width  (consumer-side native resolution) */
++    uint32_t height;     /* buffer logical height (consumer-side native resolution) */
++    uint32_t format;
++    uint64_t modifier;
++    uint32_t offset;
++} __attribute__((packed));
++
++#define INPUT_TYPE_TOUCH          1
++#define INPUT_TYPE_KEY            2
++#define INPUT_TYPE_POINTER_MOTION 3
++#define INPUT_TYPE_POINTER_BUTTON 4
++#define INPUT_TYPE_POINTER_AXIS   5
++#define INPUT_TYPE_TOUCH_FRAME    6
++/* Not really input: the consumer reports its current display refresh rate over
++ * the same data channel so the producer can repace its RenderLoop at runtime.
++ * Deliberately reuses the InputEvent framing (DATA_MSG_INPUT_EVENT) so the
++ * producer's poll_input_event() drains it like any other event instead of
++ * stalling the stream on an unknown DATA_MSG_* header. */
++#define INPUT_TYPE_DISPLAY_REFRESH 7
++#define INPUT_TYPE_CLIPBOARD      8
++#define INPUT_TYPE_TEXT_INPUT      9
++#define INPUT_TYPE_ACTION         10
++/* Consumer -> producer: hands back the fds for a requested service (e.g. camera).
++ * The InputEvent carries { service type, fdnum }; the fdnum fds follow as a
++ * separate DATA_MSG_INPUT_EXTEND_FDS message (SCM_RIGHTS). */
++#define INPUT_TYPE_RESOURCE       11
++#define INPUT_TYPE_RESOURCE_INVALID 12
++
++/* Native tablet input. Each record retains the 20-byte InputEvent ABI. TOOL
++ * describes a stable tool; POSITION/TILT stage axes and FRAME commits one
++ * hardware sample. No trailing payload, new fd, or daemon handshake is needed. */
++#define INPUT_TYPE_TABLET_TOOL     13
++#define INPUT_TYPE_TABLET_POSITION 14
++#define INPUT_TYPE_TABLET_TILT     15
++#define INPUT_TYPE_TABLET_FRAME    16
++
++#define TABLET_TOOL_PEN    1
++#define TABLET_TOOL_ERASER 2
++#define TABLET_CAP_PRESSURE 1u
++#define TABLET_CAP_TILT     2u
++#define TABLET_CAP_DISTANCE 4u
++#define TABLET_FLAG_PROXIMITY 1u
++#define TABLET_FLAG_TIP_DOWN  2u
++#define TABLET_FLAG_CANCELED  4u
++#define TABLET_BUTTON_PRIMARY   1u /* Linux BTN_STYLUS */
++#define TABLET_BUTTON_SECONDARY 2u /* Linux BTN_STYLUS2 */
++
++/* Service identifiers used by OUTPUT_TYPE_RESOURCES_REQUEST / INPUT_TYPE_RESOURCE. */
++#define SERVICE_TYPE_CAMERA 1
++
++#define INPUT_ACTION_DOWN    0
++#define INPUT_ACTION_UP      1
++#define INPUT_ACTION_MOVE    2
++
++struct InputEvent {
++    uint32_t type;
++    union {
++        struct {
++            int32_t  action;
++            float    x;
++            float    y;
++            int32_t  pointer_id;
++        } touch;
++        struct {
++            int32_t  action;
++            int32_t  keycode;
++        } key;
++        struct {
++            float    x;
++            float    y;
++            float    dx;
++            float    dy;
++        } pointer_motion;
++        struct {
++            uint32_t button;
++            int32_t  pressed;
++        } pointer_button;
++        struct {
++            uint32_t axis;
++            float    value;
++            int32_t  discrete;
++        } pointer_axis;
++        struct {
++            uint32_t refresh_mhz; // current display refresh rate, milli-Hz
++        } display;
++        struct {
++            uint32_t size; // notification header; raw clipboard bytes follow
++        } clipboard;
++        struct {
++            uint32_t size; // notification header; raw UTF-8 text bytes follow
++        } text_input;
++        struct {
++            uint32_t action;
++            int32_t value;
++        } input_action;
++        struct {
++            uint32_t type;
++            uint32_t fdnum; // number of fds following in DATA_MSG_INPUT_EXTEND_FDS
++        } resource;
++        struct {
++            uint32_t tool_id, tool_type, capabilities, device_id;
++        } tablet_tool;
++        struct {
++            uint32_t tool_id;
++            float x, y, pressure; /* buffer pixels; pressure normalized [0,1] */
++        } tablet_position;
++        struct {
++            uint32_t tool_id;
++            float tilt_x, tilt_y, distance; /* degrees; distance normalized [0,1] */
++        } tablet_tilt;
++        struct {
++            uint32_t tool_id, flags, buttons, time_msec;
++        } tablet_frame;
++        struct {
++            uint32_t padding[4];
++        };
++    };
++} __attribute__((packed));
++
++struct OutputEvent{
++    uint32_t type;
++    union {
++        struct {
++            uint32_t size; // notification header; raw clipboard bytes follow
++        } clipboard;
++        struct {
++            uint32_t type;
++            uint32_t args[3]; //support 3 args
++        } resources_request;
++        struct {
++            uint32_t var;   //CONSUMER_VAR_* identifier
++            uint32_t value; //new UINT32 value (0 = default / release)
++        } set_consumer_var;
++        struct {
++            pid_t pid;      // PID as seen in the producer's PID namespace
++            uint8_t flags;  // SCHEDULING_FLAG_*
++        } scheduling;
++        struct
++        {
++            uint32_t padding[4];
++        };
++
++    };
++} __attribute__((packed));
++
++#define OUTPUT_TYPE_CLIPBOARD 1
++#define OUTPUT_TYPE_RESOURCES_REQUEST 2
++/* Producer -> consumer: set a transient Android-side runtime parameter (UINT32).
++ * Fixed-size OutputEvent { var, value }, no trailing payload. A non-zero value
++ * requests the Android app enable the corresponding behaviour while asserted; 0
++ * withdraws the request. The consumer regresses every var to 0 on its own
++ * fallback, so the producer MUST resend the current value on each reconnect. */
++#define OUTPUT_TYPE_SET_CONSUMER_VAR 3
++/* Producer -> consumer: foreground-scheduling switch. The producer reports
++ * the currently focused subtree after every reconnect and on each activation
++ * change: {previous pid, off} before {new pid, on}, so each event is
++ * self-contained. The compositor itself is the default focus -- with no
++ * active client it reports its own pid like any other app. pid is as seen in
++ * the producer's PID namespace. The consumer forwards it to the root helper,
++ * which setns()es into that namespace and writes pid into the top-app (on)
++ * or root (off) cgroup files -- an O(1) operation. */
++#define OUTPUT_TYPE_SCHEDULING 4
++
++/* scheduling.flags */
++#define SCHEDULING_FLAG_SETTREE 0x01 /* operate on pid's whole process subtree */
++#define SCHEDULING_FLAG_ON      0x02 /* 1 = move into top-app, 0 = restore */
++
++/* Var identifiers addressable via OUTPUT_TYPE_SET_CONSUMER_VAR. */
++/* 1 = force-enable Android pointer capture (Wayland zwp_locked_pointer_v1 active,
++ *   a game grabbed the mouse for relative motion); 0 = release. */
++#define CONSUMER_VAR_CAPTURE_MOUSE 1
++
++/*
++ * Audio runs on its own dedicated bidirectional socketpair (hello fd slot 4),
++ * deliberately kept off the data channel so a burst of PCM never head-of-line
++ * blocks input/clipboard. The socket is full duplex: the producer writes desktop
++ * playback PCM that the consumer reads, and the consumer writes microphone PCM
++ * that the producer reads -- each side only ever reads what the other wrote.
++ * Every direction sends one AUDIO_MSG_FORMAT, then a stream of AUDIO_MSG_PCM.
++ *
++ * PCM is interleaved per frame. For stereo (channels == 2) the sample order
++ * within each frame is LEFT then RIGHT, i.e. channel positions FL, FR -- the
++ * producer's SPA channel map and the consumer's AAudio stereo layout must both
++ * honour this order so the left/right channels are never swapped.
++ *
++ * Audio quality is negotiated, not pinned: the consumer owns the real hardware,
++ * so on connect it opens its AAudio streams, reads back the rate/channels the
++ * device actually chose, and sends one AUDIO_MSG_FORMAT per direction (tagged with
++ * role) to the producer. The producer builds its PipeWire sink/source to match,
++ * so neither side resamples blindly and the PCM byte math lines up on both ends.
++ */
++#define AUDIO_MSG_FORMAT 1
++#define AUDIO_MSG_PCM    2
++#define AUDIO_MSG_SHM 3 // request shared-memory ring-buffer audio transport instead of socket sends (fewer copies, lower latency)
++#define AUDIO_MSG_SHM_FD 4 // producer -> consumer: shared-memory fd, consumer mmaps it and reads audio data directly
++
++/* PCM sample format codes for struct audio_format.format. */
++#define AUDIO_FORMAT_S16LE 0
++
++/* Which direction a struct audio_format describes. */
++#define AUDIO_ROLE_PLAYBACK 0   /* producer -> consumer (desktop sound -> speaker) */
++#define AUDIO_ROLE_CAPTURE  1   /* consumer -> producer (mic -> virtual source)    */
++
++struct audio_format {
++    uint32_t rate;       /* frames per second the device chose, e.g. 48000 / 44100 */
++    uint32_t channels;   /* interleaved; stereo is L,R (FL,FR) */
++    uint32_t format;     /* AUDIO_FORMAT_* */
++    uint32_t role;       /* AUDIO_ROLE_* -- which direction this describes */
++    uint32_t quantum;    /* requested buffer in frames (latency preset); 0 = engine default */
++} __attribute__((packed));
++
++struct audio_msg {
++    uint32_t type;       /* AUDIO_MSG_FORMAT | AUDIO_MSG_PCM */
++    uint32_t size;       /* payload bytes that follow this header */
++} __attribute__((packed));
++
++
++#endif
+diff --git a/src/backends/huskwd/wdproto/common/socket_utils.c b/src/backends/huskwd/wdproto/common/socket_utils.c
+new file mode 100644
+index 0000000..c8924f4
+--- /dev/null
++++ b/src/backends/huskwd/wdproto/common/socket_utils.c
+@@ -0,0 +1,124 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* for recvmsg()/SCM_RIGHTS; DE builds already define it */
++#endif
++#include "socket_utils.h"
++
++#include <errno.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++int send_fds(int sock, const void *data, size_t data_len,
++             const int *fds, int fd_count)
++{
++    struct iovec iov = {
++        .iov_base = (void *)data,
++        .iov_len  = data_len,
++    };
++
++    char cmsg_buf[CMSG_SPACE(sizeof(int) * fd_count)];
++    memset(cmsg_buf, 0, sizeof(cmsg_buf));
++
++    struct msghdr msg = {
++        .msg_iov        = &iov,
++        .msg_iovlen     = 1,
++        .msg_control    = cmsg_buf,
++        .msg_controllen = sizeof(cmsg_buf),
++    };
++
++    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++    cmsg->cmsg_level = SOL_SOCKET;
++    cmsg->cmsg_type  = SCM_RIGHTS;
++    cmsg->cmsg_len   = CMSG_LEN(sizeof(int) * fd_count);
++    memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * fd_count);
++
++    ssize_t n = sendmsg(sock, &msg, MSG_NOSIGNAL);
++    return (n == (ssize_t)data_len) ? 0 : -1;
++}
++
++int recv_fds(int sock, void *data, size_t data_len,
++             int *fds, int fd_count, int *fds_received)
++{
++    struct iovec iov = {
++        .iov_base = data,
++        .iov_len  = data_len,
++    };
++
++    char cmsg_buf[CMSG_SPACE(sizeof(int) * fd_count)];
++    memset(cmsg_buf, 0, sizeof(cmsg_buf));
++
++    struct msghdr msg = {
++        .msg_iov        = &iov,
++        .msg_iovlen     = 1,
++        .msg_control    = cmsg_buf,
++        .msg_controllen = sizeof(cmsg_buf),
++    };
++
++    ssize_t n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
++    if (n <= 0)
++        return -1;
++
++    *fds_received = 0;
++    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++    if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
++        int count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++        if (count > fd_count)
++            count = fd_count;
++        memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * count);
++        *fds_received = count;
++    }
++
++    return (int)n;
++}
++
++int connect_unix(const char *path)
++{
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0)
++        return -1;
++
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++int send_all(int fd, const void *buf, size_t len)
++{
++    const uint8_t *p = buf;
++    size_t sent = 0;
++    while (sent < len) {
++        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
++        if (n <= 0) {
++            if (n < 0 && errno == EINTR)
++                continue;
++            return -1;
++        }
++        sent += n;
++    }
++    return 0;
++}
++
++int recv_all(int fd, void *buf, size_t len)
++{
++    uint8_t *p = buf;
++    size_t got = 0;
++    while (got < len) {
++        ssize_t n = recv(fd, p + got, len - got, 0);
++        if (n <= 0) {
++            if (n < 0 && errno == EINTR)
++                continue;
++            return -1;
++        }
++        got += n;
++    }
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/backends/huskwd/wdproto/common/socket_utils.h b/src/backends/huskwd/wdproto/common/socket_utils.h
+new file mode 100644
+index 0000000..06ba8f4
+--- /dev/null
++++ b/src/backends/huskwd/wdproto/common/socket_utils.h
+@@ -0,0 +1,18 @@
++#ifndef DISPLAY_SOCKET_UTILS_H
++#define DISPLAY_SOCKET_UTILS_H
++
++#include <stddef.h>
++
++int send_fds(int sock, const void *data, size_t data_len,
++             const int *fds, int fd_count);
++
++int recv_fds(int sock, void *data, size_t data_len,
++             int *fds, int fd_count, int *fds_received);
++
++int connect_unix(const char *path);
++
++int send_all(int fd, const void *buf, size_t len);
++
++int recv_all(int fd, void *buf, size_t len);
++
++#endif
+diff --git a/src/main_wayland.cpp b/src/main_wayland.cpp
+index 25ae041..4ffd7d6 100644
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -11,6 +11,7 @@
+ #include "config-kwin.h"
+ 
+ #include "backends/drm/drm_backend.h"
++#include "backends/huskwd/huskwd_backend.h"
+ #include "backends/virtual/virtual_backend.h"
+ #include "backends/wayland/wayland_backend.h"
+ #include "backends/x11/windowed/x11_windowed_backend.h"
+@@ -444,6 +445,7 @@ int main(int argc, char *argv[])
+         X11,
+         Wayland,
+         Virtual,
++        Huskwd,
+     };
+ 
+     BackendType backendType;
+@@ -463,6 +465,10 @@ int main(int argc, char *argv[])
+         backendType = BackendType::Wayland;
+     } else if (parser.isSet(virtualFbOption)) {
+         backendType = BackendType::Virtual;
++    } else if (qEnvironmentVariableIsSet("HUSK_WD_SOCKET")) {
++        // LinuxHub: guest 会话里 App 会导出 HUSK_WD_SOCKET，父合成器（Mutter/KWin）都据此接管显示。
++        qInfo("HUSK_WD_SOCKET is set, using the HuskWD backend");
++        backendType = BackendType::Huskwd;
+     } else {
+         if (qEnvironmentVariableIsSet("WAYLAND_DISPLAY")) {
+             qInfo("No backend specified, automatically choosing Wayland because WAYLAND_DISPLAY is set");
+@@ -514,6 +520,11 @@ int main(int argc, char *argv[])
+         }
+         a.setOutputBackend(std::make_unique<KWin::DrmBackend>(a.session()));
+         break;
++    case BackendType::Huskwd: {
++        a.setSession(KWin::Session::create(KWin::Session::Type::Noop));
++        a.setOutputBackend(std::make_unique<KWin::HuskwdBackend>(qEnvironmentVariable("HUSK_WD_SOCKET")));
++        break;
++    }
+     case BackendType::Virtual: {
+         auto outputBackend = std::make_unique<KWin::VirtualBackend>();
+         for (int i = 0; i < outputCount; ++i) {
+-- 
+2.34.1
+
