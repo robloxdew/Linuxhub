@@ -1,0 +1,59 @@
+name: KWin HuskWD backend — compile check
+
+# 目的：在没有 arm64 设备、没有本地 KF6 的情况下，验证 src/backends/huskwd/ 里
+# 那 4 个 KWin 子类是否真的能对着真实的 KWin 头文件编过。
+#
+# 用 Debian trixie 容器：它有 kwin-dev（6.x 头）+ Qt6 + KF6，是少数能直接
+# apt 装到 KWin 6 开发头的发行版。ubuntu-24.04 只有 KF5，编不了 6.x。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kwin-patch/**'
+      - '.github/workflows/kwin-huskwd-compile.yml'
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config \
+            qt6-base-dev qt6-base-private-dev \
+            libkf6coreaddons-dev libkf6config-dev libkf6windowsystem-dev \
+            kwin-dev kwin-wayland \
+            libepoxy-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev
+
+      - uses: actions/checkout@v4
+
+      - name: 取出后端源文件（只要新增的 src/backends/huskwd/**）
+        run: |
+          mkdir -p build-src
+          cd build-src
+          git init -q .
+          git apply --include='src/backends/huskwd/*' ../kwin-patch/0001-huskwd-backend.patch
+          ls -R src/backends/huskwd | head -30
+
+      - name: 逐个编译（谁报错谁负责）
+        run: |
+          set -x
+          SRC=build-src/src/backends/huskwd
+          INC="-I$SRC -I$SRC/wdproto -I/usr/include/KWin $(pkg-config --cflags Qt6Core Qt6Gui epoxy 2>/dev/null)"
+          mkdir -p out
+          fail=0
+          for f in huskwd_producer huskwd_framesink huskwd_output huskwd_backend huskwd_egl_backend huskwd_layer; do
+            echo "=== $f"
+            g++ -std=c++20 -fPIC -c $INC "$SRC/$f.cpp" -o "out/$f.o" 2>&1 | tail -40 || fail=1
+          done
+          echo "FAIL=$fail"
+
+      - name: 环境自述（失败时才知道到底缺什么）
+        if: always()
+        run: |
+          echo "--- kwin-dev 版本"; dpkg -l | grep -E 'kwin-dev|qt6-base-dev ' || true
+          echo "--- 头文件"; ls /usr/include/KWin 2>/dev/null | head -20 || ls /usr/include | grep -i kwin || true
+          echo "--- kwin cmake config"; find /usr -name 'KWinConfig.cmake' 2>/dev/null | head -3
