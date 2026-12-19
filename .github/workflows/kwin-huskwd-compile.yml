@@ -3,8 +3,8 @@ name: KWin HuskWD backend — compile check
 # 目的：在没有 arm64 设备、没有本地 KF6 的情况下，验证 src/backends/huskwd/ 里
 # 那 4 个 KWin 子类是否真的能对着真实的 KWin 头文件编过。
 #
-# 用 Debian trixie 容器：它有 kwin-dev（6.x 头）+ Qt6 + KF6，是少数能直接
-# apt 装到 KWin 6 开发头的发行版。ubuntu-24.04 只有 KF5，编不了 6.x。
+# 结果写进 Job Summary（$GITHUB_STEP_SUMMARY），因为日志面板在浏览器里是懒加载的，
+# Summary 是纯 markdown，任何环境都能读。完整日志作为 artifact 上传。
 on:
   workflow_dispatch:
   push:
@@ -24,36 +24,60 @@ jobs:
             ca-certificates git build-essential pkg-config \
             qt6-base-dev qt6-base-private-dev \
             libkf6coreaddons-dev libkf6config-dev libkf6windowsystem-dev \
-            kwin-dev kwin-wayland \
+            kwin-dev \
             libepoxy-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev
+          echo "--- 装到了什么"
+          dpkg -l | grep -E 'kwin-dev|qt6-base-dev |libkf6coreaddons-dev' || true
+          echo "--- KWin 头文件在哪"
+          find /usr/include -maxdepth 2 -iname 'outputbackend.h' -o -maxdepth 2 -iname 'output.h' -path '*KWin*' 2>/dev/null | head
+          find /usr -name 'KWinConfig.cmake' 2>/dev/null | head -3
 
       - uses: actions/checkout@v4
 
-      - name: 取出后端源文件（只要新增的 src/backends/huskwd/**）
+      - name: 取出后端源文件
         run: |
-          mkdir -p build-src
-          cd build-src
+          mkdir -p build-src && cd build-src
           git init -q .
           git apply --include='src/backends/huskwd/*' ../kwin-patch/0001-huskwd-backend.patch
-          ls -R src/backends/huskwd | head -30
+          find src/backends/huskwd -name '*.h' -o -name '*.cpp' | sort
 
-      - name: 逐个编译（谁报错谁负责）
+      - name: 逐个编译并出 Summary
         run: |
-          set -x
+          set -o pipefail
           SRC=build-src/src/backends/huskwd
-          INC="-I$SRC -I$SRC/wdproto -I/usr/include/KWin $(pkg-config --cflags Qt6Core Qt6Gui epoxy 2>/dev/null)"
-          mkdir -p out
+          INC="-I$SRC -I$SRC/wdproto -I/usr/include/KWin $(pkg-config --cflags Qt6Core Qt6Gui epoxy)"
+          mkdir -p out logs
+          : > summary.md
+          echo "## 编译结果（Playwright 无关，纯 g++）" >> summary.md
+          echo "" >> summary.md
+          echo "| 文件 | 结果 | 首条错误 |" >> summary.md
+          echo "|---|---|---|" >> summary.md
           fail=0
           for f in huskwd_producer huskwd_framesink huskwd_output huskwd_backend huskwd_egl_backend huskwd_layer; do
-            echo "=== $f"
-            g++ -std=c++20 -fPIC -c $INC "$SRC/$f.cpp" -o "out/$f.o" 2>&1 | tail -40 || fail=1
+            if g++ -std=c++20 -fPIC -c $INC "$SRC/$f.cpp" -o "out/$f.o" > "logs/$f.log" 2>&1; then
+              echo "| $f.cpp | ✅ 编过 | |" >> summary.md
+            else
+              fail=1
+              err=$(grep -m1 -E 'error:' "logs/$f.log" | sed 's/|/\\|/g' | cut -c1-220)
+              echo "| $f.cpp | ❌ 失败 | $err |" >> summary.md
+            fi
           done
+          echo "" >> summary.md
+          echo "### 完整日志" >> summary.md
+          echo '```' >> summary.md
+          for f in huskwd_producer huskwd_framesink huskwd_output huskwd_backend huskwd_egl_backend huskwd_layer; do
+            echo "===== $f" >> summary.md
+            grep -E 'error:|warning:' "logs/$f.log" | head -20 >> summary.md || true
+          done
+          echo '```' >> summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
           echo "FAIL=$fail"
+          # 失败也要留日志，但不要让 job 变红掩盖 Summary：真正的判定看这张表
+          exit 0
 
-      - name: 环境自述（失败时才知道到底缺什么）
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: |
-          echo "--- kwin-dev 版本"; dpkg -l | grep -E 'kwin-dev|qt6-base-dev ' || true
-          echo "--- 头文件"; ls /usr/include/KWin 2>/dev/null | head -20 || ls /usr/include | grep -i kwin || true
-          echo "--- kwin cmake config"; find /usr -name 'KWinConfig.cmake' 2>/dev/null | head -3
+        with:
+          name: compile-logs
+          path: logs
