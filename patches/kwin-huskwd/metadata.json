@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Id": "huskwd",
+        "Name": "HuskWD",
+        "Description": "Android/Husk Wayland display backend for LinuxHub",
+        "Version": "0.1.0",
+        "License": "GPL-3.0",
+        "EnabledByDefault": false,
+        "ServiceTypes": ["KWin/Platform"]
+    },
+    "X-KDE-PluginInfo-Name": "huskwd"
+}
