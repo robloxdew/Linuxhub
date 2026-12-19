@@ -61,6 +61,16 @@ app:   libdisplay_consumer ◄────────────────�
   mmap → 宿主 select（shm 索引 + eventfd）→ 画彩条 → 回 frame-done（1 字节槽位号）→ 宿主校验像素。
 - 结果：PASS，10 帧。这一步把「协议理解是否正确」从推断变成了实测。
 
+**阶段 0.6（已完成，接线方式被纠正）**
+- 发现上一版假设错了：KWin 6 的输出后端**不是可加载插件**。`src/main_wayland.cpp` 里后端是枚举
+  （`Kms/X11/Wayland/Virtual`），`KWin::Plugin` 只服务于 effects 一类扩展。LinuxHub 对 Mutter 的做法就是
+  改源码重编（`libmutter-14.so.0.0.0`），KWin 只能照抄。
+- 因此产出物改为 **KWin 源码补丁** `kwin-patch/0001-huskwd-backend.patch`：新增 `src/backends/huskwd/`
+  （`OutputBackend` / `Output` / `AbstractEglBackend` / `OutputLayer` 四个子类 + 已验证的协议层），
+  并在 `main_wayland.cpp` 里按 `$HUSK_WD_SOCKET` 选择该后端。
+- 已验证：补丁对上游 `v6.1.5` `git apply --check` 干净通过；协议层在补丁树内 `-Wall -Wextra` 编译通过。
+- 未验证：KWin 侧 5 个文件没有真正编译（本机无 Qt 6.6/KF6），上屏未验证。
+
 **阶段 1：点亮静态画面**
 - 在 Ubuntu 24.04 arm64 上装 Plasma 6（`runtime/kde-6/` 的包集），把 producer 编成 `libhuskwd_producer.a`。
 - KWin 平台插件先只做一件事：`SCREEN_INFO` → 建 Output，创建交换链，每帧把纯色/测试图写进 dma-buf。
