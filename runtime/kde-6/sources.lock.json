@@ -1,0 +1,36 @@
+{
+  "distribution": "ubuntu-24.04-arm64",
+  "plasma_series": "6.1",
+  "desktop_session": "plasma-wayland",
+  "compositor": "kwin_wayland --platform huskwd",
+  "packages": [
+    "plasma-desktop",
+    "plasma-workspace",
+    "plasma-workspace-wayland",
+    "kwin-wayland",
+    "kwin-common",
+    "plasma-pa",
+    "plasma-nm",
+    "systemsettings",
+    "kscreen",
+    "libkf6coreaddons6",
+    "libkf6config6",
+    "breeze",
+    "breeze-icon-theme",
+    "fonts-noto-cjk",
+    "xdg-desktop-portal-kde",
+    "polkit-kde-agent-1",
+    "plasma-workspace-dev",
+    "kwin-dev"
+  ],
+  "replaces": [
+    "gnome-shell",
+    "mutter",
+    "libmutter-14-0",
+    "gnome-session",
+    "gnome-settings-daemon",
+    "nautilus"
+  ],
+  "notes": "kwin-wayland 必须替换为带 huskwd 平台后端的构建；plasma-workspace-dev/kwin-dev 仅构建期需要。",
+  "verified": false
+}
