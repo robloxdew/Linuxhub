@@ -51,9 +51,15 @@ app:   libdisplay_consumer ◄────────────────�
 
 ## 4. 分阶段计划与验收标准
 
-**阶段 0（可在此环境完成，本次已交付）**
+**阶段 0（已完成）**
 - fork 仓库、写设计文档、落 producer/backend 骨架、KDE 运行时的包清单。
-- 验收：文件结构清晰、协议常量与上游逐字一致；不声称可运行。
+- 验收：文件结构清晰、协议常量与上游逐字一致。
+
+**阶段 0.5（已完成，协议层验证）**
+- `huskwd_producer` + `huskwd_framesink` 在 x86_64 Linux 上编译通过（`-Wall -Wextra` 零告警），
+  并用 `huskwd_mocktest` 端到端跑通：握手 → 5 个 fd 槽位 → `BUFS_READY` 的 SCM_RIGHTS dma-buf →
+  mmap → 宿主 select（shm 索引 + eventfd）→ 画彩条 → 回 frame-done（1 字节槽位号）→ 宿主校验像素。
+- 结果：PASS，10 帧。这一步把「协议理解是否正确」从推断变成了实测。
 
 **阶段 1：点亮静态画面**
 - 在 Ubuntu 24.04 arm64 上装 Plasma 6（`runtime/kde-6/` 的包集），把 producer 编成 `libhuskwd_producer.a`。
